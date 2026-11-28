@@ -34,6 +34,22 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.0.52" date="2026-11-28">
+      <description>
+        <p>Notes that could not be saved now save: a list item starting
+        with "#", "-" or "+", a lone "+" line, and a heading ending in
+        " #". Saving no longer changes a note: spaces, tabs and empty
+        sub-bullets stay as written, and "3.5" or "#tag" are no longer
+        escaped in the file.</p>
+        <p>A local note changed by another program while it is open is
+        merged, or shown as a conflict, instead of being overwritten.
+        Notes in a folder reached through a symlink open again.</p>
+        <p>Pasting into a heading keeps it a heading, and a pasted
+        picture gets a line of its own. A click opens web and mail links
+        only. OneNote never uploads a file from your computer that a page
+        names, and a refused title change no longer stops the save.</p>
+      </description>
+    </release>
     <release version="1.0.51" date="2026-11-26">
       <description>
         <p>A numbered list in OneNote that starts at a number other than 1
