@@ -16,7 +16,7 @@ Tool {
       if (line.isList) {
         return line.indent.substring(2) + line.prefix + line.content
       }
-      var content = line.content.indexOf(editor.nbsp4) === 0 ? line.content.substring(4) : line.content
+      var content = line.content.indexOf(editor.nbsp4) === 0 ? line.content.substring(editor.nbsp4.length) : line.content
       return line.indent + line.prefix + content
     })
   }

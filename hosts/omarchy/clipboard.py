@@ -2,7 +2,8 @@
 behind Backend.readClipboard, answering the same shapes the native host's
 QClipboard reader does (hosts/standalone/runtime.cpp):
 
-    python3 clipboard.py types   -> {"types": ["image/png", …], "image": "image/png" | ""}
+    python3 clipboard.py types   -> {"types": ["image/png", …], "image": "image/png" | "",
+                                     "text": true | false}
     python3 clipboard.py text    -> {"text": "…"}      ("" when no text is on offer)
     python3 clipboard.py html    -> {"html": "…"}      ("" when no HTML is on offer)
     python3 clipboard.py image   -> {"mime": …, "data": <base64>}   ({} when none is on offer)
@@ -14,8 +15,10 @@ carries the bytes, bounded.
 import base64
 import json
 import os
+import select
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "services", "clipboard"))
@@ -34,6 +37,10 @@ def types():
     return [t.strip() for t in listed.stdout.decode("utf-8", "replace").split("\n") if t.strip()]
 
 
+# The plain-text flavours a clipboard offers; HTML is not among them.
+PLAIN_TEXT = ("text/plain", "text/plain;charset=utf-8", "UTF8_STRING", "STRING", "TEXT")
+
+
 def image_type(available):
     for mime in MIME_SUFFIX:
         if mime in available:
@@ -46,12 +53,12 @@ def clipboard_image():
     if not mime:
         return {}    # no image on offer: the ordinary answer, not a failure
     try:
-        proc = subprocess.run(["wl-paste", "--type", mime], capture_output=True, timeout=20)
+        data = bounded(["wl-paste", "--type", mime], MAX_CLIPBOARD, 20)
     except (OSError, subprocess.SubprocessError) as error:
         return {"error": "could not read the clipboard: %s" % error}
-    if len(proc.stdout) > MAX_CLIPBOARD:
+    if data is None:
         return {"error": "the clipboard image is too large"}
-    return {"mime": mime, "data": base64.b64encode(proc.stdout).decode("ascii")}
+    return {"mime": mime, "data": base64.b64encode(data).decode("ascii")}
 
 
 def clipboard_text():
@@ -76,19 +83,46 @@ def clipboard_html():
 
 def flavour(key, mime):
     try:
-        proc = subprocess.run(["wl-paste", "--no-newline", "--type", mime], capture_output=True, timeout=10)
+        data = bounded(["wl-paste", "--no-newline", "--type", mime], MAX_TEXT, 10)
     except (OSError, subprocess.SubprocessError) as error:
         return {"error": "could not read the clipboard: %s" % error}
-    if len(proc.stdout) > MAX_TEXT:
+    if data is None:
         return {"error": "the clipboard text is too large"}
-    return {key: proc.stdout.decode("utf-8", "replace")}
+    return {key: data.decode("utf-8", "replace")}
+
+
+def bounded(command, limit, timeout):
+    """The command's output, read no further than `limit` bytes: None when
+    it has more, and the command is stopped rather than read to its end."""
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        try:
+            data = read_until(proc.stdout, limit + 1, time.monotonic() + timeout)
+        finally:
+            proc.kill()
+    return None if len(data) > limit else data
+
+
+def read_until(stream, limit, deadline):
+    """Up to `limit` bytes from the pipe, before `deadline`."""
+    chunks, size = [], 0
+    while size < limit:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([stream], [], [], remaining)[0]:
+            raise subprocess.TimeoutExpired("wl-paste", 0)
+        chunk = os.read(stream.fileno(), min(65536, limit - size))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        size += len(chunk)
+    return b"".join(chunks)
 
 
 def main(argv):
     command = argv[1] if len(argv) > 1 else ""
     if command == "types":
         available = types()
-        out({"types": available, "image": image_type(available)})
+        out({"types": available, "image": image_type(available),
+             "text": any(t in PLAIN_TEXT for t in available)})
     elif command == "text":
         out(clipboard_text())
     elif command == "html":

@@ -11,6 +11,6 @@ Tool {
   shortcutModifiers: Qt.ControlModifier | Qt.ShiftModifier
 
   function execute() {
-    editor.insertHtml("Hello")
+    editor.insertText("Hello")
   }
 }

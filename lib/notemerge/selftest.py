@@ -1,6 +1,7 @@
 """Merge and recovery tests using synthetic notes, without a provider or UI."""
 from pathlib import Path
 import itertools
+import os
 import stat
 import sys
 import tempfile
@@ -410,6 +411,21 @@ class StoreTests(unittest.TestCase):
             self.assertEqual(recovered["view"], view)
             self.assertTrue(recovered["recovered"])
 
+    def test_withdrawn_intent_leaves_the_committed_note_and_no_draft(self):
+        with self.store() as store:
+            view = store.open(note("old body", "Old title"))["view"]
+            store.stage(view, note("new body", "New title"))
+            store.prepare(note("old body", "Old title"))
+            store.commit(note("new body", "Old title"), accepted_fields=("body",))
+            kept = store.withdraw()
+            self.assertEqual((kept["title"], kept["body"]), ("Old title", "new body"))
+            self.assertIsNone(store.recover())
+        with self.store() as store:
+            self.assertIsNone(store.recover())
+            # The next read builds on the backend's own copy.
+            opened = store.open(note("new body", "Old title"))
+            self.assertFalse(opened.get("recovered"))
+
     def test_invalid_baseline_and_corrupt_journal_are_not_overwritten(self):
         with self.store() as store:
             with self.assertRaises(ValueError):
@@ -420,6 +436,27 @@ class StoreTests(unittest.TestCase):
             with self.store():
                 pass
         self.assertEqual(path.read_text(), "broken")
+
+    def test_a_journal_that_is_not_a_regular_file_is_refused_and_left_alone(self):
+        # The journal is read while its lock is held: a FIFO that blocked the
+        # read would stall every save of the note, and a symlink would read
+        # another file as the note's recovery data.
+        with self.store() as store:
+            store.open(note("ours"))
+            path = store.path
+        elsewhere = Path(self.temp.name) / "elsewhere.json"
+        path.rename(elsewhere)
+        path.symlink_to(elsewhere)
+        with self.assertRaises(ValueError):
+            with self.store():
+                pass
+        self.assertTrue(path.is_symlink())
+        path.unlink()
+        os.mkfifo(path)
+        with self.assertRaises(ValueError):
+            with self.store():
+                pass
+        self.assertTrue(stat.S_ISFIFO(os.lstat(path).st_mode))
 
     def test_failed_persistence_prevents_starting_a_save(self):
         with self.store() as store:

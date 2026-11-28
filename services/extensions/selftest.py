@@ -128,6 +128,23 @@ class Catalog(unittest.TestCase):
         descriptor = result["commands"][0]
         self.assertIn("Hello!", packagefiles.read_resource(descriptor["root"], "greetings.json"))
 
+    def test_an_entry_the_settings_cannot_use_leaves_the_default(self):
+        # As the application reads its settings: an entry that is not an
+        # object, or an `enabled` that is not true or false, decides nothing.
+        self.package()
+        self.package("greeting", "two")
+        for entry in (True, "on", [1], {"enabled": "no"}, {"enabled": 1}):
+            with self.subTest(entry=entry):
+                self.request["settings"] = {"plugins": {"org.example.greeting": entry, "org.example.colors": entry}}
+                result = manifest.discover(self.request)
+                self.assertEqual(result["commands"], [], "a code package stays off by default")
+                self.assertEqual(len(result["themes"]), 1, "a data package stays on by default")
+        for settings in ({"plugins": 5}, {"plugins": []}, 7):
+            with self.subTest(settings=settings):
+                self.request["settings"] = settings
+                with self.assertRaises(ValueError):
+                    manifest.discover(self.request)
+
     def test_duplicates_reject_both_and_removal_has_no_orphans(self):
         first = self.package()
         second = self.package(directory="two")
@@ -247,6 +264,45 @@ class Catalog(unittest.TestCase):
                                             capture_output=True, timeout=20, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertTrue(json.loads(result.stdout)["error"])
+
+
+class PluginCheck(unittest.TestCase):
+    """The skill's check script, copied out of the tree as a user installs it."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        script = self.root / "skills/note-note-plugin/scripts/check.py"
+        script.parent.mkdir(parents=True)
+        shutil.copy(ROOT / "skills/note-note-plugin/scripts/check.py", script)
+        self.script = script
+        self.config = self.root / "config/notenote"
+        self.config.mkdir(parents=True)
+        # Where `cmake -DCMAKE_INSTALL_PREFIX=$HOME/.local` puts the app.
+        (self.root / "data").mkdir()
+        (self.root / "data/note-note").symlink_to(ROOT, target_is_directory=True)
+        self.env = dict(os.environ, HOME=str(self.root), XDG_CONFIG_HOME=str(self.root / "config"),
+                        XDG_DATA_HOME=str(self.root / "data"), PYTHONDONTWRITEBYTECODE="1")
+
+    def check(self, *arguments):
+        return subprocess.run([sys.executable, str(self.script), *arguments], text=True, capture_output=True,
+                              timeout=30, env=self.env)
+
+    def test_finds_the_app_installed_in_the_users_data_folder(self):
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("App:     " + str(self.root / "data/note-note"), result.stdout)
+
+    def test_an_entry_the_app_cannot_use_is_checked_not_crashed(self):
+        shutil.copytree(ROOT / "examples/plugins/greeting", self.config / "plugins/greeting")
+        (self.config / "config.json").write_text(json.dumps({"plugins": {"org.example.greeting": True}}))
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("disabled", result.stdout, "a non-object entry leaves the code package off, as in the app")
+        result = self.check("--enable", "org.example.greeting")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("command     org.example.greeting/greet", result.stdout)
 
 
 class Themes(unittest.TestCase):

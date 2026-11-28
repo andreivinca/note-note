@@ -26,6 +26,7 @@ file's owner names.
 Standard library only, and `lib/` is already on the path of every script that
 imports this.
 """
+import http.client
 import json, os, sys, time, urllib.request
 
 import fileio
@@ -37,6 +38,9 @@ import readfile
 HOME = os.path.expanduser("~")
 STATE_DIR = os.environ.get("NOTE_NOTE_STATE_DIR") or os.path.join(os.environ.get("XDG_STATE_HOME", HOME + "/.local/state"), "omarchy")
 CACHE_DIR = os.environ.get("NOTE_NOTE_CACHE_DIR") or os.path.join(os.environ.get("XDG_CACHE_HOME", HOME + "/.cache"), "omarchy")
+# Where the host stages a pasted picture (services/clipboard/clipboard.py):
+# the one place outside its own caches a provider takes a file to upload.
+PASTE_DIR = os.environ.get("NOTE_NOTE_PASTE_DIR") or os.path.join(CACHE_DIR, "note-note-paste")
 
 # A save's payload — a note's title and body — whether it arrives on stdin or
 # in a file: the one limit the host's own writer keeps (lib/fileio.py).
@@ -178,6 +182,11 @@ def read_bounded(response, max_bytes, deadline=None):
     which is what the deadline is for. The body is taken with `read1`, which
     returns after one socket read; `read(n)` waits for the full n bytes and
     could outlive the deadline on the same drip.
+
+    A body that ends before its Content-Length is an `http.client.IncompleteRead`,
+    as `read()` would raise: `read1` answers a connection closed early with
+    an empty read, which would otherwise pass part of a resource for all of
+    it. A chunked body cut short raises the same from `read1` itself.
     """
     chunks, size = [], 0
     while True:
@@ -185,6 +194,9 @@ def read_bounded(response, max_bytes, deadline=None):
             raise TimeoutError("the response did not arrive in time")
         chunk = response.read1(min(65536, max_bytes + 1 - size))
         if not chunk:
+            owed = getattr(response, "length", None)
+            if owed:
+                raise http.client.IncompleteRead(b"".join(chunks), owed)
             return b"".join(chunks)
         size += len(chunk)
         if size > max_bytes:
@@ -200,7 +212,7 @@ def read_error_body(error, max_bytes, deadline):
     with error:
         try:
             return read_bounded(error, max_bytes, deadline)
-        except (OverflowError, TimeoutError):
+        except (OverflowError, OSError, http.client.HTTPException):
             return b""
 
 

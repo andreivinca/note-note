@@ -35,7 +35,7 @@ function picked(entry, keys) {
 // What each provider needs done for the config to go from old to new: a
 // changed resource, or being turned on or off, replaces the instance; a
 // changed live setting — one the provider declared in `liveSettings`
-// (PROVIDERS.md) — is handed to the instance it has. `liveOf(id)` answers a
+// (docs/providers.md) — is handed to the instance it has. `liveOf(id)` answers a
 // provider's live settings, and none for one not running.
 function plan(oldConfig, newConfig, ids, liveOf) {
   return ids.map(function(id) {

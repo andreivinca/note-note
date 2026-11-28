@@ -30,7 +30,8 @@ Item {
   property bool hasTitle: true
   // Pages that cannot be written back safely (OneNote pages with images).
   property bool readOnly: false
-  // Tool ids the current provider supports (see PROVIDERS.md); null = all.
+  // Tool ids the current provider supports (docs/providers.md, `tools`);
+  // null = all.
   property var enabledTools: null
   property color foreground: Colors.menu.text
   property color accent: Colors.accent
@@ -38,10 +39,9 @@ Item {
   // the native marker glyph vanishes under it (block decorations, below).
   property color background: Colors.menu.background
   property string fontFamily: Style.font.menuFamily
-  // The body must NOT be fixed-pitch: Qt's Markdown writer serialises any
-  // monospace text as a code span and drops bold/italic/underline.
   // The note's own type: its title and text. `fontFamily` is the chrome
-  // around it, including the menus.
+  // around it, including the menus. A fixed-pitch face is fine: inline code
+  // is the generic `monospace` family exactly (docs/engine-notes.md).
   property string noteFontFamily: "sans-serif"
   property int bodyFontSize: Style.font.title
   // The conversion service (services/markdown/Markdown.qml). The document is
@@ -246,6 +246,10 @@ Item {
     }
   }
 
+  // The author changed the note: the title was typed in, or the body's
+  // content changed — which the body's text-change handler alone reports,
+  // whichever key, tool or paste made the change, so a tool that changed
+  // nothing reports nothing.
   signal edited()
   // A short message for the host's status line.
   signal statusRequested(string text)
@@ -279,7 +283,7 @@ Item {
   }
 
 
-  // Puts a note in the editor.  shown(ok), optional, runs once the document
+  // Puts a note in the editor.  shown(ok, reason), optional, runs once the document
   // holds it — which for a Markdown note is after an asynchronous conversion,
   // so a caller that has state to settle when the note is really on screen
   // (the host's loading flag, its read-only hold) settles it there and not
@@ -287,6 +291,9 @@ Item {
   // the document is then left empty on purpose, since an editable blank is
   // what autosave would write back over the note, and the host holds it
   // read-only with the reason said (business-requirements.md, goal 2).
+  // `reason` is set when the note holds what the editor cannot write back
+  // (services/markdown/Markdown.qml, toHtml), whichever provider it came
+  // from: the host holds that note read-only too, with this reason said.
   // A setNote that a newer one overtook never calls its `shown`: the editor
   // now belongs to the newer note, and so does the host's state.
   function setNote(t, body, shown) {
@@ -300,17 +307,17 @@ Item {
     if (root.plain || !root.markdown || !body) {
       showBody(body || "", token)
       if (shown) {
-        shown(true)
+        shown(true, "")
       }
       return
     }
-    root.markdown.toHtml(body, function(html, ok) {
+    root.markdown.toHtml(body, function(html, ok, reason) {
       if (token !== root.noteToken) {
         return  // a newer note won the race
       }
       root.showBody(ok ? html : "", token)
       if (shown) {
-        shown(ok)
+        shown(ok, reason)
       }
     }, root.documentBase)
   }
@@ -382,9 +389,29 @@ Item {
     focusEditor()
   }
 
+  // ── links ───────────────────────────────────────────────────────────
+  // A click opens a web or a mail link and nothing else. A note's links
+  // are untrusted (docs/security.md): a file:, smb: or application link
+  // opened on a click hands its target to whatever the desktop has
+  // registered for it. Any link still goes into a note as it was written.
+  readonly property var openedSchemes: ["http", "https", "mailto"]
+
+  function openLink(href) {
+    var scheme = (/^([a-z][a-z0-9+.-]*):/i.exec(href) || [])[1]
+    if (scheme && root.openedSchemes.indexOf(scheme.toLowerCase()) >= 0) {
+      root.linkOpenRequested(href)
+      return
+    }
+    root.statusRequested("Only web and mail links open from a note, not " + (scheme ? scheme + ": links" : "this one"))
+  }
+
   // ── pasting ─────────────────────────────────────────────────────────
   // Ctrl+V is ours only long enough to ask what the clipboard holds: a
-  // picture is inserted as an image, anything else is the editor's own paste.
+  // picture on its own is inserted as an image, anything else is the
+  // editor's own paste. A clipboard holding text beside a picture — a
+  // spreadsheet's cells, a document's selection — pastes the text: the
+  // picture is only how the source looked. Inside a code block every paste
+  // is the plain paste, a picture included.
   function paste() {
     if (root.readOnly) {
       return
@@ -393,34 +420,37 @@ Item {
       area.paste()
       return
     }
-    if (!root.canImages) {
-      // Say so rather than swallowing the paste: a picture that lands nowhere
-      // looks like the app is broken.
-      var context = root.editContext()
-    root.clipboard.hasImage(function(isImage) {
+    if (selectionInCode()) {
+      pastePlain()
+      return
+    }
+    var context = root.editContext()
+    root.clipboard.hasImage(function(isImage, hasText) {
       if (!root.contextCurrent(context)) {
         return
       }
-        if (isImage) {
-          root.statusRequested("This notebook cannot store images")
+      if (!isImage || hasText) {
+        pasteRich()
+        return
+      }
+      if (!root.canImages) {
+        // Say so rather than swallowing the paste: a picture that lands
+        // nowhere looks like the app is broken.
+        root.statusRequested("This notebook cannot store images")
+        return
+      }
+      root.clipboard.takeImage(function(image, error) {
+        if (!root.contextCurrent(context)) {
+          return
+        }
+        if (error) {
+          root.statusRequested(error)
+        } else if (image) {
+          root.insertImage(image.path)
         } else {
           pasteRich()
         }
       })
-      return
-    }
-    var context = root.editContext()
-    root.clipboard.takeImage(function(image, error) {
-      if (!root.contextCurrent(context)) {
-        return
-      }
-      if (error) {
-        root.statusRequested(error)
-      } else if (image) {
-        root.insertImage(image.path)
-      } else {
-        pasteRich()
-      }
     })
   }
 
@@ -473,7 +503,6 @@ Item {
         }
       })
       area.cursorPosition = from + added
-      root.edited()
     })
   }
 
@@ -503,14 +532,12 @@ Item {
   }
 
   // Ctrl+Shift+V: the clipboard's text and nothing that rode along with it —
-  // no fonts, no colours, no source formatting. The text goes in escaped, so
-  // nothing in it can read as markup; newlines become line breaks, and
-  // white-space:pre keeps the runs of spaces (a pasted snippet's indentation)
-  // that Qt's HTML parser folds otherwise. Inserted after the selection and
-  // the selection removed second, the highlight's order, for the same
-  // block-start reason. A clipboard with no text pastes nothing. Inside a
-  // code block the text goes in the way typing would put it there
-  // (typeInCode): the span would strip the mono family off the line.
+  // no fonts, no colours, no source formatting. The text goes in the way
+  // typing puts it there: in the caret's own character format, so text
+  // pasted into a heading or a bold run is heading or bold text, and no
+  // character in it can read as markup. Newlines become line breaks in
+  // prose; a run of spaces stays as it was pasted, as typed spaces do.
+  // Inside a code block each newline is a code line (typeInCode).
   function pastePlain() {
     if (root.readOnly) {
       return
@@ -539,17 +566,11 @@ Item {
         typeInCode(from, to, lines)
         return
       }
-      var esc = lines.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/\n/g, "<br />")
-      var before = area.length, added = 0
+      var typed = lines.replace(/\n/g, "\u2028")
       atomic(function() {
-        area.insert(to, '<span style="white-space:pre;">' + esc + "</span>")
-        added = area.length - before
-        if (from !== to) {
-          area.remove(from, to)
-        }
+        area.cursorSelection.text = typed
       })
-      area.cursorPosition = from + added
-      root.edited()
+      area.cursorPosition = from + typed.length
     })
   }
 
@@ -647,30 +668,42 @@ Item {
       end = from + added
     }
     area.cursorPosition = end
-    root.edited()
     return end
   }
 
+  // A pasted picture on a line of its own, in place of the selection: a
+  // picture is a block of its own in every backend, and the save can only
+  // leave it untouched if the text is not wrapped around it
+  // (plugins/org.note-note.onenote/onenote_md.py). The native helper splits
+  // the caret's line around it (insertImageBlock); without the helper the
+  // picture goes in after the caret's block, by the Markdown route, as the
+  // rule and the table do.
   function insertImage(path) {
     if (root.readOnly || root.plain) {
       return
     }
-    var at = area.cursorPosition
-    // On its own line: a picture is a block of its own in every backend, and
-    // the save can only leave it untouched if the text is not wrapped around
-    // it (plugins/org.note-note.onenote/onenote_md.py). Its line uses the
-    // image-height rule that the converter and native normalizer also use.
     var source = "file://" + encodeURI(path).replace(/"/g, "%22")
-    var paragraph = '<p style="line-height:' + Dialect.IMAGE_LINE_GAP_PX
-                  + '; -qt-line-height-type:line-distance;"><img src="' + source + '" alt="" /></p>'
+    if (!nativeBlocks.item) {
+      insertSnippet("![](" + source.replace(/\(/g, "%28").replace(/\)/g, "%29") + ")")
+      root.statusRequested("Image pasted")
+      return
+    }
+    var from = Math.min(area.selectionStart, area.selectionEnd)
+    var to = Math.max(area.selectionStart, area.selectionEnd)
+    var at = -1
     atomic(function() {
-      area.insert(at, paragraph)
-      guardImageAt(at)
+      at = nativeBlocks.item.insertImageBlock(from, to, source)
+      if (at >= 0) {
+        area.cursorPosition = at + 1
+        guardImageAt(at)
+      }
     })
+    if (at < 0) {
+      return
+    }
     // fitImageAt stays outside: its width write joins the closed block
     // (setImageWidth's `join`), so one ctrl+z still takes the whole paste.
     fitImageAt(at)
-    root.edited()
     root.statusRequested("Image pasted")
   }
 
@@ -732,7 +765,6 @@ Item {
     } finally {
       root.replayingHistory = false
     }
-    root.edited()
   }
 
   function deleteParagraphBoundary() {
@@ -744,7 +776,6 @@ Item {
       return false
     }
     area.cursorPosition = position
-    root.edited()
     return true
   }
 
@@ -756,7 +787,6 @@ Item {
       return false
     }
     root.updateInList()
-    root.edited()
     return true
   }
 
@@ -767,7 +797,6 @@ Item {
     if (!nativeBlocks.item.removeQuoteAtStart(area.cursorPosition)) {
       return false
     }
-    root.edited()
     return true
   }
 
@@ -799,7 +828,6 @@ Item {
     }
     root.typedList = { caret: caret, revision: nativeBlocks.item.contentRevision }
     root.updateInList()
-    root.edited()
     return true
   }
 
@@ -824,21 +852,11 @@ Item {
       return false
     }
     area.cursorPosition = position
-    root.edited()
     root.updateInTable()
     return true
   }
 
-  // One tool, one undo step. A tool edits in strokes — highlight inserts
-  // the restyled copy and then removes the original, a block tool removes
-  // the whole document and inserts the rewrite — and Qt's undo stack
-  // records every stroke on its own, so ctrl+z used to surface the
-  // in-between states: both copies of the word, or an empty note. The
-  // brackets are QTextCursor's edit block (cpp/textblocks.h), Qt's own
-  // transaction — everything inside lands in one undo step, and the
-  // normalize passes that join the edit join the same step. Without the
-  // native helper there is nothing to bracket with and undo walks the
-  // strokes again — the one degradation of the fallback.
+  // Text colour and list styles are set through the native helper only.
   readonly property bool canColorText: !!nativeBlocks.item
   readonly property bool canStyleLists: !!nativeBlocks.item
 
@@ -856,8 +874,18 @@ Item {
     return nativeBlocks.item.setTextColor(from, to, color)
   }
 
-  // The transaction opens at the caret: undo puts the caret back where
-  // the edit began, not at the top of the note (cpp/textblocks.h).
+  // One tool, one undo step. A tool edits in strokes — highlight inserts
+  // the restyled copy and then removes the original, a block tool removes
+  // the whole document and inserts the rewrite — and Qt's undo stack
+  // records every stroke on its own, so ctrl+z would surface the
+  // in-between states: both copies of the word, or an empty note. The
+  // brackets are QTextCursor's edit block (cpp/textblocks.h), Qt's own
+  // transaction — everything inside lands in one undo step, and the
+  // normalize passes that join the edit join the same step. Without the
+  // native helper there is nothing to bracket with and undo walks the
+  // strokes — the one degradation of the fallback. The transaction opens
+  // at the caret: undo puts the caret back where the edit began, not at
+  // the top of the note.
   function atomic(edit, joinPrevious) {
     var nb = nativeBlocks.item
     if (!nb) {
@@ -896,7 +924,6 @@ Item {
     }
     area.select(backwards ? selection.to : selection.from, backwards ? selection.from : selection.to)
     updateContext()
-    root.edited()
     return true
   }
 
@@ -942,7 +969,6 @@ Item {
     })
     if (handled) {
       updateContext()
-      root.edited()
     }
     return handled
   }
@@ -1042,7 +1068,6 @@ Item {
           then()
         }
       })
-      root.edited()
       focusEditor()
     }, root.documentBase)
   }
@@ -1051,8 +1076,9 @@ Item {
   // Qt's plain text separates table cells with U+FDD0 and ends a table with
   // U+FDD1; paragraphs elsewhere end with U+2029. The caret is in a cell when
   // the nearest separator before it is a cell separator and the nearest one
-  // after it is a cell or table-end separator — checked in small chunks so
-  // long notes stay cheap.
+  // after it is a cell or table-end separator. The scan reads the whole
+  // text, as a ranged getText answers with a whole table, and a note past
+  // 200,000 characters is not scanned.
   property bool inTable: false
   readonly property string cellSep: "\uFDD0"
   readonly property string tableEnd: "\uFDD1"
@@ -1113,7 +1139,6 @@ Item {
       return false
     }
     area.cursorPosition = position
-    root.edited()
     root.updateInTable()
     return true
   }
@@ -1446,7 +1471,6 @@ Item {
       return
     }
     root.updateDecorations()
-    root.edited()
   }
 
   // A screenshot pastes far wider than the pane; give it the display cap the
@@ -1499,7 +1523,6 @@ Item {
           area.insert(position, Dialect.documentHtml(html))
           area.cursorPosition = position + area.length - before
         })
-        root.edited()
         root.focusEditor()
       }, root.documentBase)
       return
@@ -1527,12 +1550,6 @@ Item {
     return starts[Math.max(0, Math.min(block, starts.length - 1))] || 0
   }
 
-  // Select the (single-character) content of a document block.
-  function selectBlock(block) {
-    var start = blockStart(block)
-    area.select(start, Math.min(start + 1, area.length))
-  }
-
   // ── leaving a block: the second Enter ───────────────────────────────
   // Qt's own Enter continues a code block, quote or list with a fresh empty
   // line; Enter again on that empty line leaves the block instead, through
@@ -1543,6 +1560,17 @@ Item {
   // The caret's block as the dialect sees it: its kind (code line, quote
   // line, list item), whether it is empty, and whether it ends its run —
   // from the native inspector when built, from the document's HTML when not.
+  // The block at `pos` is a heading to the reader: Qt's heading tag, or
+  // text in a font size (cpp/textedits.h, isHeading).
+  function headingAt(pos) {
+    if (nativeBlocks.item) {
+      return nativeBlocks.item.blocks().some(function(block) {
+        return block.position <= pos && pos <= block.end && block.heading
+      })
+    }
+    return /<h[1-6]\b/.test(area.getFormattedText(pos, Math.min(pos + 1, area.length)))
+  }
+
   function blockInfoAt(pos) {
     // The full text once, indexed — never ranged getText, which answers
     // with the whole table for any range touching one (see updateInTable).
@@ -1595,11 +1623,9 @@ Item {
     }
     if (nativeBlocks.item && nativeBlocks.item.leaveEmptyList(area.cursorPosition)) {
       updateInList()
-      root.edited()
       return true
     }
     if (nativeBlocks.item && nativeBlocks.item.leaveEmptyQuote(area.cursorPosition)) {
-      root.edited()
       return true
     }
     if (root.tableReturn()) {
@@ -1631,7 +1657,6 @@ Item {
         return false
       }
       area.cursorPosition = target
-      root.edited()
       return true
     }
     // The caret's block, bounded by a paragraph separator and the table's
@@ -1694,10 +1719,7 @@ Item {
     })
   }
 
-  // `seed` (optional) is text that caused the leave: a character typed with
-  // the caret on a rule lands as the new paragraph's first character rather
-  // than on the ruler (typeLeavesRule).
-  function leaveBlock(kind, seed) {
+  function leaveBlock(kind) {
     if (kind === "code" && landNatively(function(blocks, position) { return blocks.leaveEmptyCode(position) })) {
       return
     }
@@ -1729,7 +1751,7 @@ Item {
       } else if (kind === "list" || kind === "quote") {
         out.splice(i, 1, "", Dialect.BLANK_PARAGRAPH, "")
       }
-      landOn(out, target, seed)
+      landOn(out, target)
     })
   }
 
@@ -1767,7 +1789,6 @@ Item {
       return false
     }
     area.cursorPosition = caret
-    root.edited()
     return true
   }
 
@@ -1928,7 +1949,6 @@ Item {
     }
     area.insert(pos, '<span style="white-space:pre;"> </span>')
     area.cursorPosition = area.length
-    root.edited()
     return true
   }
 
@@ -2201,7 +2221,6 @@ Item {
         visible: root.hasTitle
         enabled: root.hasNote && !root.readOnly
         placeholderText: "Untitled"
-        // The title sits a step behind the body: slightly faded.
         foreground: root.foreground
         accent: root.accent
         font.family: root.noteFontFamily
@@ -2290,7 +2309,7 @@ Item {
           // Qt's activation remains available when the module is absent.
           onLinkActivated: function(link) {
             if (!nativeBlocks.item) {
-              root.linkOpenRequested(link)
+              root.openLink(link)
             }
           }
           HoverHandler {
@@ -2306,7 +2325,7 @@ Item {
             onTapped: function(eventPoint) {
               var href = root.linkAt(eventPoint.position.x, eventPoint.position.y)
               if (href) {
-                root.linkOpenRequested(href)
+                root.openLink(href)
               }
             }
           }
@@ -2373,6 +2392,15 @@ Item {
               return
             }
             if (event.key !== Qt.Key_Return && event.key !== Qt.Key_Enter) {
+              return
+            }
+            // A heading is one line in Markdown, so it holds no line break:
+            // Shift+Enter in one starts the next line, as Enter does.
+            if (event.modifiers === Qt.ShiftModifier && root.headingAt(area.cursorPosition)) {
+              atomic(function() {
+                area.cursorSelection.text = "\n"
+              })
+              event.accepted = true
               return
             }
             if (!(event.modifiers & (Qt.ControlModifier | Qt.ShiftModifier | Qt.AltModifier))

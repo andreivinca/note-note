@@ -256,7 +256,7 @@ class UploadTests(unittest.TestCase):
         self.assertEqual(uploads.parts, [])
 
     def test_acknowledged_upload_becomes_the_copy_s_resource(self):
-        uploads = onenote.Uploads(upload_known=True)
+        uploads = onenote.Uploads()
         content = uploads.render_uploads(uploads.audio_ref(RESOURCE, "Voice.3gp", "nn-audio-copy"))
         self.assertEqual(len(uploads.parts), 1)
         self.assertIn('data-id="nn-audio-copy"', content)
@@ -269,7 +269,7 @@ class UploadTests(unittest.TestCase):
         self.assertEqual(onenote.recording_identity().resolve(RESOURCE, "nn-audio-other"), (RESOURCE, "nn-audio-other"))
 
     def test_new_recording_uses_the_shared_upload_limits(self):
-        uploads = onenote.Uploads(upload_known=True)
+        uploads = onenote.Uploads()
         uploads.audio_ref(RESOURCE, "Voice.3gp")
         with patch.object(onenote, "MAX_UPLOAD_PARTS", 1):
             uploads.audio_ref(RESOURCE, "Voice.3gp")

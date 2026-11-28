@@ -17,8 +17,10 @@ QString themeDirectory(const char *variable, const char *hostVariable, const QSt
     // Flatpak redirects application storage into ~/.var/app. Desktop theme
     // files still belong to the host's XDG directories, granted read-only
     // by the manifest. This does not change application or account storage.
+    // Clean, as QDir answers paths: the watcher stops its walk up the tree
+    // where a parent's path equals one of these.
     const QString value = qEnvironmentVariable(qEnvironmentVariableIsEmpty("FLATPAK_ID") ? variable : hostVariable);
-    return QDir::isAbsolutePath(value) ? value : QDir::homePath() + fallback;
+    return QDir::cleanPath(QDir::isAbsolutePath(value) ? value : QDir::homePath() + fallback);
 }
 
 QColor alpha(QColor color, qreal value)

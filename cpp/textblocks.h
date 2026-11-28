@@ -3,15 +3,16 @@
 // are your images, and how large are they drawn?"
 //
 // QML's TextEdit exposes the document only as serialised HTML
-// (getFormattedText), so the editor's quote bars used to find quote blocks
-// by scanning that HTML with a regex. This class reads the same answers from
-// the QTextDocument itself, through the TextEdit's `textDocument` property.
-// It is inspection first: the writes are canonical list margins
-// (normalizeListMargins) and an image's display width (setImageWidth, the
-// corner-handle resize), both format-only, a blank filler character
-// into a block Qt would otherwise hide (fillEmptyBlocksBeforeTables), and
-// text put in the way typing would (insertPlainText, the plain paste
-// inside a code block).
+// (getFormattedText), which the fallback scans with a regex
+// (ui/QuoteBars.js). This class reads the same answers from the
+// QTextDocument itself, through the TextEdit's `textDocument` property, and
+// makes the edits QML cannot: the repairs that keep the document in the
+// writer's form — canonical list margins (normalizeListMargins), line
+// heights, and a blank filler character into a block Qt would otherwise
+// hide (fillEmptyBlocksBeforeTables) — an image's display width
+// (setImageWidth, the corner-handle resize), text put in the way typing
+// would (insertPlainText, the plain paste inside a code block), and a
+// pasted picture on a line of its own (insertImageBlock).
 // Removing an empty paragraph also lives here: it must keep the following
 // block's list membership and character format, which QML cannot set.
 // Table operations use native frame boundaries to target the caret's table,
@@ -70,7 +71,7 @@ class TextBlocks : public QObject
     // its number or checkbox sits in. Qt's 40px leaves a wide gap; the
     // editor sizes it to its font so a list sits close to the margin.
     Q_PROPERTY(qreal listIndent READ listIndent WRITE setListIndent NOTIFY listIndentChanged)
-    static constexpr int Version = 9;
+    static constexpr int Version = 10;
 
 public:
     Q_INVOKABLE int insertFormattedText(int from, int to, const QString &text, const QVariantMap &styles);
@@ -182,15 +183,14 @@ public:
     // The editor's tools edit in strokes — highlight inserts the restyled
     // copy and then removes the original; a block tool removes the whole
     // document and inserts the rewrite — and Qt's undo stack records every
-    // stroke on its own, so ctrl+z used to surface a tool's intermediate
+    // stroke on its own, so ctrl+z would surface a tool's intermediate
     // states. These brackets make the strokes one transaction: each edit
     // between them, whoever makes it (the QML insert/remove and the
     // normalize joins alike), lands in a single undo step. It is the same
     // QTextCursor edit block setImageWidth uses, document-global — but the
     // cursor that opens it is where undo puts the caret back: Qt records
-    // its position with the transaction (QTextCursor::beginEditBlock). A
-    // throwaway cursor stood at 0, so undoing a paste sent the caret to the
-    // top of the note. `caret` is the editor's caret before the edit; a
+    // its position with the transaction (QTextCursor::beginEditBlock), and
+    // a cursor at 0 would send undo's caret to the top of the note. `caret` is the editor's caret before the edit; a
     // position the document does not have opens nothing. Joining the
     // previous transaction records no caret: that one's stands. The depth
     // guard keeps a stray end from underflowing Qt's counter — the QML side
@@ -218,7 +218,8 @@ public:
     // in: the 40/40 margin pair is a quote, left-only steps are indents,
     // and a block background marks a code line (qthtml/dialect.py).
     // `list` says the block is an item of a QTextList, which is how the
-    // editor knows a second Enter should leave the list. `marker` is the
+    // editor knows a second Enter should leave the list; `heading` that the
+    // block is one to the reader (textedits.h). `marker` is the
     // item's task-list state — 0 none, 1 an unchecked box, 2 a checked one.
     // Non-list paragraphs have no marker, even when Qt retains an old flag.
     // Qt Quick paints the marker as a raw ☐/☒ glyph hardcoded in its
@@ -255,6 +256,16 @@ public:
     // step. Answers with the caret's place after the text, or -1 for a
     // range the document does not have.
     Q_INVOKABLE int insertPlainText(int from, int to, const QString &text);
+
+    // A pasted picture, named `source`, as a block of its own: the selection
+    // from `from` to `to` goes, and the caret's block is split around the
+    // picture, the text before and after it keeping their block's format.
+    // An empty line becomes the picture's line. The picture's line keeps a
+    // list item's membership and a quote's margins; a heading's or a code
+    // line's style does not hold a picture, so the line is a paragraph
+    // there. One undo step. Answers the picture's position, or -1 for a
+    // range the document does not have.
+    Q_INVOKABLE int insertImageBlock(int from, int to, const QString &source);
 
     Q_INVOKABLE void normalizeLinks();
 

@@ -2,32 +2,27 @@
 
 Qt's writer keeps appearance, not semantics, so this is where appearance is
 read back as meaning: a font size becomes a heading, both margins become a
-quote, a monospace run becomes code. Every rule it applies is named in
-`dialect`; nothing here invents one of its own.
+quote, a monospace run becomes code. What each appearance means is named in
+`dialect`, which `writer` emits; how the meaning is written as Markdown —
+which lines a list item, a break or a code block takes — is this module's.
 
 The unit of work is a *chunk* — one or more Markdown lines plus the kind of
 block that produced them — because two neighbouring monospace paragraphs are
 one fenced code block, and that can only be seen once both have been read.
 
-The result is then verified: it is re-parsed, and if a single character of the
-note's text would have changed meaning, the whole document is rendered again
-with strict escaping. Under-escaping is the one failure that silently edits
-someone's note, so it is the one failure that is checked for.
+The result is then verified: it is re-parsed, and if the note's text would
+read back different — a character added, lost or swallowed as a marker; white
+space aside — the whole document is rendered again with strict escaping.
+Under-escaping is the failure that silently edits someone's note, so it is
+the one checked for; a change of structure that keeps the text is not seen
+by the check, and is what the escapes themselves must get right.
 """
 import re
 from itertools import groupby
 
 from . import dialect
-from .siblings import parse, walk_text, htmltree, htmltables, textcolor, UNDERLINE_PATTERN
+from .siblings import parse, walk_text, audio, htmltree, htmltables, liststyles, mdtext, textcolor, UNDERLINE_PATTERN
 from .imagesize import local_path, width_of
-from .mdtext import escape_inline, escape_line_start, escape_table_cell, code_span, code_fence
-from .mdtext import escape_image_alt, escape_link_destination
-import audio
-import liststyles
-
-# Four non-breaking spaces per level: Markdown has no paragraph indent, and
-# this is the form the providers already translate into a real one.
-INDENT_TEXT = "\u00a0" * 4
 
 # Marks the inline reader as being inside a heading: there, the heading's own
 # weight is not bold, and only the heavier weight the writer uses is.
@@ -47,7 +42,20 @@ INLINE_MARKERS = (
 UNDERLINE = re.compile(UNDERLINE_PATTERN)
 
 
+# A list can break into the paragraph above it only with an item that has
+# text and, numbered, counts from 1 (CommonMark's rule, which the parser
+# follows). Below any other, the paragraph's text reads on: a bare `-` as a
+# setext underline that makes the paragraph a heading, `2. b` as words.
+INTERRUPTING_ITEM = re.compile(r"[ \t]*(?:[-+*]|1[.)])[ \t]+\S")
+
+# A line holding nothing but the break that ends it, written as a backslash
+# break: a line of spaces is a blank line, which ends the block.
+EMPTY_LINE = "\\"
+# The two spaces that end a line before a break.
+BREAK = "  "
+
 NO_BLOCK = -1
+CELL_BLOCK_TAGS = frozenset({"p", "pre", "div", "h1", "h2", "h3", "h4", "h5", "h6"})
 LIST_BLOCK_TAGS = frozenset({"p", "div", "h1", "h2", "h3", "h4", "h5", "h6",
                              "ul", "ol", "blockquote", "table", "hr"})
 
@@ -213,6 +221,13 @@ class _Reader:
                            [block for chunk in inner for block in chunk.blocks])]
         if node.tag in ("p", "h1", "h2", "h3", "h4", "h5", "h6", "div"):
             return self.paragraph(node)
+        if node.tag == "pre":
+            # Not the dialect's code (a paragraph on the code marker, which
+            # Qt never writes as <pre>), but a block pasted from a page: Qt
+            # keeps it as one <pre> per line, and each is a code line.
+            text = self.plain(node.children)
+            lines = [_code_line(line) for line in text.split("\n")] if text.strip("\n") else [""]
+            return [_Chunk("code", lines, [self.take()] * len(lines))]
         return self.walk(node)                         # a wrapper we don't model
 
     def paragraph(self, node):
@@ -237,20 +252,27 @@ class _Reader:
         # inline formatting instead of discarding the author's weight edit.
         if level and not _has_regular_text(node.children, dialect.is_bold(style)):
             head = self.inline(node.children, IN_HEADING).strip()
-            return [_Chunk("heading", ["#" * level + " " + head], [at])]
+            return [_Chunk("heading", ["#" * level + " " + mdtext.escape_heading_end(head)], [at])]
 
         if self.is_code(node, style):
             lines = [_code_line(line) for line in self.plain(node.children).split("\n")]
             return [_Chunk("code", lines, [at] * len(lines))]
 
-        prefix = "> " if dialect.is_quote(style) else INDENT_TEXT * dialect.indent_level(style)
+        quote = dialect.is_quote(style)
+        prefix = "> " if quote else dialect.INDENT_TEXT * dialect.indent_level(style)
         # A blank line's filler with text typed in front of it (the editor
         # keeps the caret ahead of the filler): the same leftover a code
         # line sheds, never the author's, so off it comes. Only the tail —
-        # a *leading* U+00A0 run is an indent (INDENT_TEXT), not a filler.
+        # a *leading* U+00A0 run is an indent (dialect.INDENT_TEXT), not a filler.
         if body.endswith(dialect.BLANK_PARAGRAPH):
             body = body[:-1]
-        lines = [prefix + escape_line_start(line) for line in body.split("\n")]
+        lines = []
+        for line in _break_lines(body):
+            # An empty line takes no indent: there is nothing on it to indent.
+            if line == EMPTY_LINE and not quote:
+                lines.append(line)
+            else:
+                lines.append(prefix + mdtext.escape_line_start(line))
         return [_Chunk("text", lines, [at] * len(lines))]
 
     def heading_level(self, node, style):
@@ -300,13 +322,14 @@ class _Reader:
                 parts.extend(self.list_continuation([child], depth, indents))
                 continue
             header, continuation = self.list_item_parts(child)
+            task = dialect.CLASS_CHECK.get(child.attrs.get("class", "")) is not None
             marker = self.marker(child, ordered, index)
             width = len("%d. " % index) if ordered else 2
             indents[depth - 1:] = [prefix + " " * width]
             body = self.inline(header).strip()
-            body_lines = body.split("\n")
-            lines = [prefix + marker + body_lines[0]]
-            lines.extend(indents[-1] + line for line in body_lines[1:])
+            body_lines = _break_lines(body)
+            lines = [prefix + marker + mdtext.escape_item_start(body_lines[0], task)]
+            lines.extend(indents[-1] + mdtext.escape_line_start(line) for line in body_lines[1:])
             kind = "item" if body else "empty_item"
             parts.append(("", _Chunk(kind, lines, [self.take()] * len(lines), ["item"] * len(lines))))
             parts.extend(self.list_continuation(continuation, depth, indents))
@@ -327,7 +350,11 @@ class _Reader:
                     kinds.extend(chunk.kinds[1:])
                     previous = chunk.kind
                     continue
-                if lines and (chunk.kind not in ("item", "empty_item", "list") or previous == "list_html"):
+                # A list right below an item's text, which it cannot break
+                # into, is set off from it by a blank line (INTERRUPTING_ITEM).
+                bare = (chunk.kind == "list" and previous in ("item", "list")
+                        and not INTERRUPTING_ITEM.match(chunk.lines[0]))
+                if lines and (chunk.kind not in ("item", "empty_item", "list") or previous == "list_html" or bare):
                     lines.append("")
                     blocks.append(NO_BLOCK)
                     kinds.append("separator")
@@ -394,9 +421,10 @@ class _Reader:
                 continue
             starts.append(self.next_block)
             for cell in cells:
-                # Enter adds paragraphs inside a cell. They fold into one
-                # Markdown cell, but still count toward later caret positions.
-                self.take(max(1, sum(child.tag == "p" for child in cell.children)))
+                # Enter adds paragraphs inside a cell, and a paste may bring
+                # code lines or a heading. They fold into one Markdown cell,
+                # but still count toward later caret positions.
+                self.take(max(1, len(_cell_blocks(cell))))
             rows.append([self.cell(cell) for cell in cells])
         if not rows:
             return [], [], "table"
@@ -433,9 +461,9 @@ class _Reader:
         return [htmltables.table_markup(rows)], [start]
 
     def cell(self, node):
-        paragraphs = [self.inline(p.children).strip() for p in node.children if p.tag == "p"]
+        paragraphs = [self.inline(block.children).strip() for block in _cell_blocks(node)]
         text = " ".join(p for p in paragraphs if p) or self.inline(node.children).strip()
-        return escape_table_cell(text)
+        return mdtext.escape_table_cell(text)
 
     # ---- inline ---------------------------------------------------------
     #
@@ -506,7 +534,7 @@ class _Reader:
         for piece, right in zip(pieces, reversed(followers)):
             left = out[-1:] or before
             if isinstance(piece, _Text):
-                out += escape_inline(piece.plain, self.strict, left, right)
+                out += mdtext.escape_inline(piece.plain, self.strict, left, right)
             elif isinstance(piece, _Marked):
                 out += piece.write(left, right)
             else:
@@ -530,9 +558,11 @@ class _Reader:
         for node in nodes or []:
             if node.tag is None:
                 out.append(_Text(node.text or "", active))
+            elif node.tag == "br" and "heading" in active:
+                out.append(_Text(" ", active))     # a heading is one line: its break is a space
             elif node.tag == "br":
-                out.append(_Run("  \n", frozenset()))     # markers never span a break
-            elif node.tag == "a":
+                out.append(_Run(BREAK + "\n", frozenset()))     # markers never span a break
+            elif node.tag == "a" and "href" in node.attrs:
                 out.append(self.anchor(node, active))
             elif node.tag == "img":
                 source = node.attrs.get("src", "")
@@ -540,9 +570,9 @@ class _Reader:
                 if recording is not None:
                     out.append(_Run(audio.markup(recording["source"], recording["title"], recording.get("id", "")), active))
                 else:
-                    alt = escape_image_alt(node.attrs.get("alt", ""))
+                    alt = mdtext.escape_image_alt(node.attrs.get("alt", ""))
                     out.append(_Run("![%s](%s)%s" % (
-                        alt, escape_link_destination(source), self.image_width(node)), active))
+                        alt, mdtext.escape_link_destination(source), self.image_width(node)), active))
             elif node.tag == "span":
                 style = dialect.style_map(node.style)
                 color = textcolor.from_style(node.style)
@@ -550,7 +580,7 @@ class _Reader:
                 if color:
                     inherited = frozenset(s for s in active if not s.startswith("color:")) | {"color:" + color}
                 if dialect.is_mono(style):
-                    out.append(_Run(code_span(self.plain(node.children)), inherited))
+                    out.append(_Run(mdtext.code_span(self.plain(node.children)), inherited))
                 else:
                     out.extend(self.runs(node.children, inherited | self.styles_of(style, inherited)))
             else:
@@ -565,7 +595,7 @@ class _Reader:
         shared = frozenset.intersection(*[run.styles for run in inner]) if inner else frozenset()
         shared -= {"link"}
         text = self.emit(inner, active | shared | {"link"}, "[", "]").strip()
-        return _Run("[%s](%s)" % (text or href, escape_link_destination(href)), active | shared)
+        return _Run("[%s](%s)" % (text or href, mdtext.escape_link_destination(href)), active | shared)
 
     def image_width(self, node):
         """A width the author gave the image, as `{width=N}` after it — the
@@ -600,7 +630,27 @@ class _Reader:
         return frozenset(found) - active
 
     def text_line(self, text):
-        return escape_line_start(escape_inline(text, self.strict))
+        return mdtext.escape_line_start(mdtext.escape_inline(text, self.strict))
+
+
+def _cell_blocks(cell):
+    """The blocks of a table cell Qt wrote: each a document block of its own."""
+    return [child for child in cell.children if child.tag in CELL_BLOCK_TAGS]
+
+
+def _break_lines(body):
+    """A block's text as its Markdown lines, one per line break in it (each
+    line before a break ends in the break's two spaces). A line the breaks
+    leave empty is EMPTY_LINE. A break ending the block has no form in
+    Markdown, which drops a break there, so it goes, and the block reads
+    the same on every save."""
+    lines = body.split("\n")
+    while len(lines) > 1 and not lines[-1].strip(" \t"):
+        lines.pop()
+        lines[-1] = lines[-1].removesuffix(BREAK)
+    if len(lines) == 1:
+        return lines
+    return [line if line.strip(" \t") else EMPTY_LINE for line in lines]
 
 
 def _has_regular_text(nodes, bold=False):
@@ -782,7 +832,7 @@ def _fence(chunks):
     out = []
     for chunk in chunks:
         if chunk.kind == "code":
-            fence = code_fence("\n".join(chunk.lines))
+            fence = mdtext.code_fence("\n".join(chunk.lines))
             out.append(_Chunk("fence", [fence] + chunk.lines + [fence],
                               [NO_BLOCK] + chunk.blocks + [NO_BLOCK],
                               ["code"] * (len(chunk.lines) + 2)))
@@ -794,7 +844,7 @@ def _fence(chunks):
 def _join(chunks, total):
     """Blocks are separated by a blank line; items and rows inside one are
     not. Trailing blanks stay: the caret map covers every line (see
-    `to_markdown`, which is where they come off for the note on disk)."""
+    `as_note`, which is where they come off for the note on disk)."""
     lines, blocks, kinds = [], [], []
     for index, chunk in enumerate(chunks):
         if index:

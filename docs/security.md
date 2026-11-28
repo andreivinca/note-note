@@ -187,6 +187,12 @@ provider keeps for it, or the resource itself. Note markup names a recording
 by URL, and a pasted fragment can name any file, so a recording URL that is
 not Graph's resource endpoint is never opened: the save is refused and the
 draft kept, and note content cannot upload a local file.
+Pictures follow the same rule from the other side: a save uploads a picture
+only from a folder the app fills itself — the provider's own image cache and
+the host's paste staging folder (`NOTE_NOTE_PASTE_DIR`) — opened through
+`lib/readfile.py` (`onenote.py`, `uploadable`). A page's own text can name a
+`file://` URL, and a pasted fragment any `<img src>`, so any other path
+refuses the save and keeps the draft.
 Text edits retain independently targeted audio objects without sending their
 bytes again. Recreated or copied recordings use multipart uploads with the
 same count, per-file and total request limits as images. A missing or oversized
@@ -328,7 +334,9 @@ replying to the reviewer.
 
 - **Assumed hostile:** note content from any backend (OneNote/Notion/Graph
   responses, page HTML, image bytes, URLs inside them), and anything on disk
-  that another process with the same uid can replace.
+  that another process with the same uid can replace. So a click on a link
+  in a note opens only an `http`, `https` or `mailto` URL
+  (`NoteEditor.openLink`); any other scheme stays in the note unopened.
 - **Trusted:** the user, the shell, the operating system, the vendored
   mistune source.
 - **Out of scope:** a compromised local account (same uid can read the tokens

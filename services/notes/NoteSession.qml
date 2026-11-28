@@ -8,6 +8,11 @@ Item {
   property var editor: null
   property var providerFor: null
   property var versionFor: null
+  // report(message, kind): what the session has to say, and about what.
+  // "note" is the note on screen — its load, why it is read-only, a
+  // refusal — worth saying only to whoever is looking; "save" is the
+  // outcome of a write the user made, a save or a delete, which must reach
+  // them even when it lands while the window is away.
   property var report: null
 
   property string currentPath: ""
@@ -146,7 +151,9 @@ Item {
     session.conflict = conflict
     editor.showConflict({
       conflict: conflict,
-      remoteName: provider ? provider.name : "Elsewhere",
+      // The other copy goes by the provider's name, or by what the provider
+      // calls it when its own name is the app's (the local notebooks').
+      remoteName: provider ? provider.conflictSource || provider.name : "Elsewhere",
       retry: function() {
         if (path !== session.currentPath) {
           return
@@ -221,6 +228,10 @@ Item {
     session.dirty = false
     session.editingView = null
     session.stored = null
+    // The version belongs to the document this load shows: a draft or a
+    // failed load shows no provider version, and the next listing's is
+    // taken as it stands (reconcile).
+    session.loadedVersion = ""
     // A note opens at its top (NoteEditor.showBody); a reload in place
     // keeps the caret and the scroll where the reader had them.
     var view = reload ? editor.viewState() : null
@@ -232,7 +243,6 @@ Item {
     }
     if (!path) {
       session.loadingNote = false
-      session.loadedVersion = ""
       return
     }
     // An accepted save can outlive selection. Returning to that note shows
@@ -264,7 +274,7 @@ Item {
       }
       session.loadedVersion = result.version || session.versionFor(session.resolvedPath(path))
       editor.documentBase = result.base || ""
-      editor.setNote(result.title || "", result.body || "", function(shown) {
+      editor.setNote(result.title || "", result.body || "", function(shown, unkept) {
         if (!session.ownsLoad(path, generation)) {
           return
         }
@@ -276,13 +286,12 @@ Item {
           editor.restoreViewState(view)
         }
         session.editingView = result.view || (session.resolvedPath(path) !== path ? session.editingView : null)
-        session.noteReady(result.editable === false, result.reason || "")
+        session.noteReady(result.editable === false || !!unkept, result.reason || unkept || "")
         if (result.recovered) {
           session.dirty = true
-          session.setDraft(path, { document: editor.snapshotDocument(),
-              view: session.editingView, epoch: session.saveEpoch[path] || 0,
-              error: "Recovered unsaved changes", conflict: result.conflict })
-          session.report("Recovered unsaved changes")
+          session.setDraft(session.resolvedPath(path), { document: editor.snapshotDocument(),
+              view: session.editingView, error: "Recovered unsaved changes", conflict: result.conflict })
+          session.report("Recovered unsaved changes", "note")
           if (result.conflict) {
             session.showConflict(path, result.conflict)
           } else if (result.retry) {
@@ -297,7 +306,7 @@ Item {
         } else {
           session.stored = { path: session.resolvedPath(path), document: editor.snapshotDocument() }
           if (reload) {
-            session.report(provider.name + ": reloaded, changed elsewhere")
+            session.report(provider.name + ": reloaded, changed elsewhere", "note")
           }
         }
       })
@@ -321,7 +330,7 @@ Item {
     session.loadingPath = ""
     session.dirty = false
     if (readOnly && reason) {
-      session.report(reason)
+      session.report(reason, "note")
     }
   }
 
@@ -329,7 +338,7 @@ Item {
     session.loadFailed = true
     session.loadingNote = false
     session.loadingPath = ""
-    session.report(message)
+    session.report(message, "note")
   }
 
   function onEdited() {
@@ -369,7 +378,7 @@ Item {
       && known.document.body === document.body
   }
 
-  // `draft` is { document, view, epoch, error, conflict }; null drops it.
+  // `draft` is { document, view, error, conflict }; null drops it.
   function setDraft(path, draft) {
     var drafts = Object.assign({}, session.drafts)
     if (draft) {
@@ -423,6 +432,12 @@ Item {
       return
     }
     var current = path === session.currentPath
+    // The open note, when it is another, is saved first, as before any
+    // operation that holds the note still: a save it asks for meanwhile
+    // would find the session locked and be lost.
+    if (!current) {
+      session.flushSave()
+    }
     var unsaved = session.holdForDeletion(path)
     session.lock()
     provider.remove(path, function(result) {
@@ -454,14 +469,13 @@ Item {
     var unsaved = current ? session.dirty || session.saveInFlight(path) : !!session.drafts[path]
     session.cancelPendingSave(path)
     var deletions = Object.assign({}, session.pendingDeletions)
-    deletions[path] = { document: recovery, view: recoveryView, unsaved: unsaved,
-                        epoch: session.saveEpoch[path] }
+    deletions[path] = { document: recovery, view: recoveryView, unsaved: unsaved }
     session.pendingDeletions = deletions
     return unsaved
   }
 
   function refuseRemoval(message, callback) {
-    session.report(message)
+    session.report(message, "note")
     callback({ error: message })
   }
 
@@ -476,13 +490,13 @@ Item {
     if (result.error) {
       if (recovery.document && recovery.unsaved && !session.drafts[path]) {
         session.setDraft(path, { document: recovery.document, view: recovery.view,
-            error: result.error, epoch: recovery.epoch })
+            error: result.error })
         if (path === session.currentPath) {
           session.dirty = true
         }
       }
       var provider = session.providerFor(path)
-      session.report((provider ? provider.name + ": " : "") + result.error)
+      session.report((provider ? provider.name + ": " : "") + result.error, "save")
     }
     var deletions = Object.assign({}, session.pendingDeletions)
     delete deletions[path]
@@ -506,7 +520,7 @@ Item {
     session.stored = null
     var epoch = (session.saveEpoch[path] || 0) + 1
     session.saveEpoch[path] = epoch
-    var draft = { document: document, view: session.editingView, epoch: epoch, error: "" }
+    var draft = { document: document, view: session.editingView, error: "" }
     session.setDraft(path, draft)
     session.dirty = false
     session.loadedVersion = ""
@@ -553,7 +567,7 @@ Item {
       }
     }
     if (result.error || result.warning) {
-      session.report(result.error || result.warning)
+      session.report(result.error || result.warning, "save")
     }
     // Release last: observers checking whether retirement is safe see the
     // final draft/error state, never a gap before a failed draft is restored.

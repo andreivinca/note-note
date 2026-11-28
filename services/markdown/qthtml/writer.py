@@ -11,9 +11,8 @@ import html as _html
 import re
 
 from . import dialect
-from .siblings import parse, textcolor
+from .siblings import parse, audio, textcolor
 from .imagesize import local_path, width_of
-from audio import display_source, DISPLAY_WIDTH, DISPLAY_HEIGHT
 
 RULE = "<hr />"
 # Stated on every block: Qt keeps the value per block and hands it back
@@ -21,6 +20,14 @@ RULE = "<hr />"
 LINE_HEIGHT = "line-height:%d%%;" % dialect.LINE_HEIGHT_PCT
 IMAGE_LINE_HEIGHT = ("line-height:%d; -qt-line-height-type:line-distance;"
                      % dialect.IMAGE_LINE_GAP_PX)
+# Stated on every block that holds text, and on a blank line so that every
+# paragraph has one form: each space of the text is the note's. Without it
+# Qt's HTML reader collapses a run of spaces to one and turns a tab, an
+# ideographic space or a narrow no-break space into a plain space. Qt's
+# export does not repeat it per block (its header keeps white space for the
+# whole document), so the reader never sees it.
+KEEP_SPACES = "white-space:pre-wrap;"
+
 # An empty block, drawn one line high. It cannot be `<p></p>` (Qt drops a
 # block with nothing in it) and it must not be `<p><br /></p>`: the break
 # opens a *second* line inside the block, so every deliberate blank line
@@ -29,7 +36,8 @@ IMAGE_LINE_HEIGHT = ("line-height:%d; -qt-line-height-type:line-distance;"
 # unchanged — and `reader` reads it back as a blank line either way.
 # Margins zeroed like every paragraph's (block_style): a blank line is one
 # line of air, not one line plus Qt's default 12px above and below it.
-BLANK = '<p style="margin-top:0px; margin-bottom:0px; %s">%s</p>' % (LINE_HEIGHT, dialect.BLANK_PARAGRAPH)
+BLANK = '<p style="margin-top:0px; margin-bottom:0px; %s %s">%s</p>' % (
+    KEEP_SPACES, LINE_HEIGHT, dialect.BLANK_PARAGRAPH)
 
 # An image opening a list item is mispainted whether or not a link wraps it
 # (measured on 6.11), so the guard below must see through the anchor.
@@ -66,6 +74,8 @@ ITEM_OPENING = {
     "thematic_break": "a list item opening with a rule",
     "table": "a list item opening with a table",
 }
+# Named as the reason for a read-only note (see `unkept`).
+RESERVED = "a reserved character (U+FFFC, U+FDD0 or U+FDD1)"
 # A GitHub alert or an Obsidian callout: a quote opening with `[!NOTE]`.
 CALLOUT = re.compile(r"\[![A-Za-z]+\]")
 
@@ -78,7 +88,17 @@ def to_html(markdown, highlight=dialect.DEFAULT_HIGHLIGHT,
     block's slab, an inline code chip); theme ink is the display
     highlighter's and never comes here. `base` is the note's own directory,
     for measuring images the note names by a relative path."""
-    return _Renderer(highlight, code_background, code_chip, base).document(parse(markdown or ""))
+    return render(markdown, highlight, code_background, code_chip, base)[0]
+
+
+def render(markdown, highlight=dialect.DEFAULT_HIGHLIGHT,
+           code_background=dialect.DEFAULT_CODE_BACKGROUND,
+           code_chip=dialect.DEFAULT_CODE_CHIP, base=""):
+    """(html, unkept): the note's HTML (to_html) and what in it the editor
+    cannot write back (unkept), from the one rendering."""
+    renderer = _Renderer(highlight, code_background, code_chip, base)
+    html = renderer.document(parse(markdown or ""))
+    return html, renderer.unkept
 
 
 def unkept(markdown):
@@ -87,11 +107,19 @@ def unkept(markdown):
     repeats, and empty when the note can be edited without losing any of
     it. It is the renderer's own account, taken as it renders, so what the
     editor shows and what this reports cannot drift apart. A note holding
-    any of it opens read-only (the local provider's load), because the
-    first save would write the editor's version over it."""
-    renderer = _Renderer(dialect.DEFAULT_HIGHLIGHT)
-    renderer.document(parse(markdown or ""))
-    return renderer.unkept
+    any of it opens read-only, whichever provider it comes from
+    (unkept_reason), because the first save would write the editor's
+    version over it."""
+    return render(markdown)[1]
+
+
+def unkept_reason(lost):
+    """Why a note holding what `unkept` named opens read-only, in the words
+    the status line says; "" for a note the editor can write back."""
+    if not lost:
+        return ""
+    named = lost[0] if len(lost) == 1 else ", ".join(lost[:-1]) + " and " + lost[-1]
+    return "This note holds %s, which Note Note cannot write back, so it opened read-only" % named
 
 
 def first_block_kind(tokens):
@@ -160,40 +188,40 @@ class _Renderer:
             blocks.insert(0, BLANK)
         return "\n".join(blocks)
 
-    def blocks(self, tokens, indent=0, quote=False):
+    def blocks(self, tokens, quote=False):
         out = []
         for token in tokens or []:
-            out.extend(self.block(token, indent, quote))
+            out.extend(self.block(token, quote))
         return out
 
-    def block(self, token, indent, quote):
+    def block(self, token, quote):
         kind = token["type"]
         if kind == "blank_line":
             return []
         if kind == "heading":
             return [self.heading(token)]
         if kind in ("paragraph", "block_text"):
-            return [self.paragraph(token, indent, quote)]
+            return [self.paragraph(token, quote)]
         if kind == "audio":
-            return [self.paragraph({"children": [token]}, indent, quote)]
+            return [self.paragraph({"children": [token]}, quote)]
         if kind == "block_quote":
-            return self.quote(token, indent)
+            return self.quote(token)
         if kind == "block_code":
-            return self.code(token, indent)
+            return self.code(token)
         if kind == "thematic_break":
             return [RULE]
         if kind == "list":
-            return [self.list(token, indent, quote)]
+            return [self.list(token, quote)]
         if kind == "table":
             return [self.table(token)]
         if kind == "block_html":
             # The editor cannot hold raw HTML. It is shown as the source it
             # is, so a note held read-only for it still shows all of itself.
             self.cannot_keep("HTML")
-            return self.code(token, indent)
+            return self.code(token)
         raise ValueError("the editor has no form for a %s block" % kind)
 
-    def quote(self, token, indent):
+    def quote(self, token):
         """Each paragraph of a quote is a quote paragraph. Whatever else a
         quote holds is drawn without the quote, and reported."""
         children = token.get("children") or []
@@ -202,8 +230,8 @@ class _Renderer:
                 self.cannot_keep(QUOTED_BLOCK[child["type"]])
         if _is_callout(children):
             self.cannot_keep("a callout")
-        blocks = self.blocks(children, indent, quote=True)
-        return blocks or [self.paragraph({}, indent, True)]
+        blocks = self.blocks(children, quote=True)
+        return blocks or [self.paragraph({}, True)]
 
     def heading(self, token):
         level = min(max(token.get("attrs", {}).get("level", 1), 1), 6)
@@ -213,19 +241,19 @@ class _Renderer:
             span += ' font-variant:%s;' % dialect.HEADING_VARIANT[level]
         # Inside a heading the author's bold is written heavier, so that it
         # survives a document where the heading itself is already bold.
-        return '<h%d style="%s"><span style="%s">%s</span></h%d>' % (
-            level, line_height(children), span, self.inline(children, heavy=True), level)
+        return '<h%d style="%s %s"><span style="%s">%s</span></h%d>' % (
+            level, KEEP_SPACES, line_height(children), span, self.inline(children, heavy=True), level)
 
-    def paragraph(self, token, indent, quote):
+    def paragraph(self, token, quote):
         children = token.get("children")
         body = self.inline(children)
         # The filler keeps an empty paragraph alive in Qt, with its block
         # format intact: an empty quote is still a place to type a quote.
         if body.strip() in ("", dialect.BLANK_PARAGRAPH):
             body = dialect.BLANK_PARAGRAPH
-        return "<p%s>%s</p>" % (self.block_style(indent, quote, children), body)
+        return "<p%s>%s</p>" % (self.block_style(quote, children), body)
 
-    def code(self, token, indent):
+    def code(self, token):
         """Qt has no <pre>: a code block is consecutive monospace paragraphs
         on the block background that marks them as one (dialect). The visible
         slab is the editor's (NoteEditor, code slabs) — the background here
@@ -234,9 +262,9 @@ class _Renderer:
         Only the first and last lines get vertical margins: room for the
         slab's padding and a gap to surrounding text, without separating
         the lines inside the code block. The left margin is the text's
-        padding inside the slab the editor draws
-        reaching CODE_PAD_PX back over it; `reader` ignores a code line's
-        margins, so it never reads back as an indent.
+        padding inside the slab, which the editor draws reaching CODE_PAD_PX
+        back over it; `reader` ignores a code line's margins, so it never
+        reads back as an indent.
 
         The paragraph carries the monospace family itself, not only its
         span: Qt gives text typed into a block whose characters have all
@@ -244,7 +272,6 @@ class _Renderer:
         the paragraph's at import (docs/engine-notes.md). Without the family
         there, deleting a line's text and retyping it left a body-font run,
         and the line stopped being code (`reader.is_code`)."""
-        margin = indent * dialect.INDENT_PX + dialect.CODE_PAD_PX
         # The parser includes one terminating newline. Earlier newlines are
         # empty code lines, including a selected empty paragraph at the end.
         lines = token.get("raw", "").removesuffix("\n").split("\n")
@@ -254,23 +281,23 @@ class _Renderer:
             bottom = dialect.CODE_MARGIN_PX if index == len(lines) - 1 else 0
             style = ("white-space:pre-wrap; margin-top:%dpx; margin-bottom:%dpx;"
                      " margin-left:%dpx; background-color:%s; font-family:'%s'; %s") % (
-                top, bottom, margin, self.code_background, dialect.MONO_FAMILY, LINE_HEIGHT)
+                top, bottom, dialect.CODE_PAD_PX, self.code_background, dialect.MONO_FAMILY, LINE_HEIGHT)
             out.append('<p style="%s"><span style="font-family:\'%s\';">%s</span></p>'
                        % (style, dialect.MONO_FAMILY,
-                          _html.escape(line, quote=False) or dialect.EMPTY_CODE_LINE))
+                          self.text(line) or dialect.EMPTY_CODE_LINE))
         return out
 
-    def block_style(self, indent, quote, children):
+    def block_style(self, quote, children):
         # Vertical margins are stated on every paragraph, and stated as zero:
         # a block typed into a fresh note carries none, and a bare <p> takes
-        # Qt's default 12px — so the first block tool's rebuild used to
-        # re-space the whole note (Enter-made lines at the line-height's
-        # rhythm, the rewrite a third wider). One line is one Enter; the air
-        # between thoughts is the author's own blank line, which the dialect
-        # already keeps (BLANK_PARAGRAPH). Same rule the line-height follows:
-        # state the form, or Qt's default drifts the typed and the re-rendered
-        # note apart.
-        height = line_height(children)
+        # Qt's default 12px, which would re-space the whole note on the first
+        # block tool's rebuild (Enter-made lines at the line-height's rhythm,
+        # the rewrite a third wider). One line is one Enter; the air between
+        # thoughts is the author's own blank line, which the dialect already
+        # keeps (BLANK_PARAGRAPH). Same rule the line-height follows: state
+        # the form, or Qt's default drifts the typed and the re-rendered note
+        # apart.
+        height = KEEP_SPACES + " " + line_height(children)
         if quote:
             # Zeroed also so neighbouring quote paragraphs read as one
             # quote — the bar the editor draws over them (NoteEditor, quote
@@ -278,14 +305,11 @@ class _Renderer:
             return (' style="margin-top:0px; margin-bottom:0px;'
                     ' margin-left:%dpx; margin-right:%dpx; %s"'
                     % (dialect.QUOTE_PX, dialect.QUOTE_PX, height))
-        if indent > 0:
-            return (' style="margin-top:0px; margin-bottom:0px; margin-left:%dpx; %s"'
-                    % (indent * dialect.INDENT_PX, height))
         return ' style="margin-top:0px; margin-bottom:0px; %s"' % height
 
     # ---- lists ----------------------------------------------------------
 
-    def list(self, token, indent, quote):
+    def list(self, token, quote):
         tag = "ol" if token.get("attrs", {}).get("ordered") else "ul"
         start = token.get("attrs", {}).get("start", 1)
         attrs = ' start="%d"' % start if tag == "ol" and start != 1 else ""
@@ -299,9 +323,9 @@ class _Renderer:
         css += "margin-top:0px;margin-bottom:0px;"
         attrs += ' style="%s"' % css
         return "<%s%s>%s</%s>" % (
-            tag, attrs, "".join(self.item(i, indent, quote) for i in token.get("children") or []), tag)
+            tag, attrs, "".join(self.item(i, quote) for i in token.get("children") or []), tag)
 
-    def item(self, token, indent, quote):
+    def item(self, token, quote):
         checked = token.get("attrs", {}).get("checked")
         is_task = token["type"] == "task_list_item"
         children = list(token.get("children") or [])
@@ -318,9 +342,9 @@ class _Renderer:
             body = dialect.IMAGE_LEAD + body  # Qt paints a leading image in the wrong place
         # Only the first paragraph belongs on the marker's line. All later
         # blocks stay in source order, including code and further paragraphs.
-        continuation = "".join(self.blocks(children, indent, quote))
+        continuation = "".join(self.blocks(children, quote))
         css = ' class="%s"' % dialect.CHECK_CLASS[bool(checked)] if is_task else ""
-        return '<li%s style="%s">%s%s</li>' % (css, line_height(body_children), body, continuation)
+        return '<li%s style="%s %s">%s%s</li>' % (css, KEEP_SPACES, line_height(body_children), body, continuation)
 
     # ---- tables ---------------------------------------------------------
 
@@ -353,7 +377,10 @@ class _Renderer:
                 return body
             return '<p style="%s"></p>' % LINE_HEIGHT
         children = cell.get("children")
-        return '<p style="%s">%s</p>' % (line_height(children), self.inline(children))
+        body = self.inline(children)
+        if not body:
+            return '<p style="%s"></p>' % LINE_HEIGHT
+        return '<p style="%s %s">%s</p>' % (KEEP_SPACES, line_height(children), body)
 
     # ---- inline ---------------------------------------------------------
 
@@ -362,7 +389,7 @@ class _Renderer:
         for token in tokens or []:
             kind = token["type"]
             if kind == "text":
-                out.append(_html.escape(token.get("raw", ""), quote=False))
+                out.append(self.text(token.get("raw", "")))
             elif kind == "codespan":
                 # The mono family is the dialect — a mono span IS a code span
                 # (`reader`); the chip beside it is only for the eye, and the
@@ -370,7 +397,7 @@ class _Renderer:
                 style = "font-family:'%s';" % dialect.MONO_FAMILY
                 if self.code_chip != "transparent":
                     style += " background-color:%s;" % self.code_chip
-                out.append(self.span(style, _html.escape(token.get("raw", ""), quote=False)))
+                out.append(self.span(style, self.text(token.get("raw", ""))))
             elif kind == "strong":
                 weight = dialect.HEAVY_WEIGHT if heavy else dialect.BOLD_WEIGHT
                 out.append(self.span("font-weight:%d;" % weight, self.inline(token.get("children"), heavy, foreground)))
@@ -401,9 +428,9 @@ class _Renderer:
                                                             self.image_width(url, attrs.get("width", 0))))
             elif kind == "audio":
                 attrs = token["attrs"]
-                source = display_source(attrs["url"], attrs["title"], attrs.get("id", ""))
+                source = audio.display_source(attrs["url"], attrs["title"], attrs.get("id", ""))
                 out.append('<img src="%s" width="%d" height="%d" />' % (
-                    _html.escape(source, quote=True), DISPLAY_WIDTH, DISPLAY_HEIGHT))
+                    _html.escape(source, quote=True), audio.DISPLAY_WIDTH, audio.DISPLAY_HEIGHT))
             elif kind == "linebreak":
                 out.append("<br />")
             elif kind == "softbreak":
@@ -411,7 +438,7 @@ class _Renderer:
             elif kind == "inline_html":
                 # Shown as the source it is, like raw HTML on a block of its own.
                 self.cannot_keep("HTML")
-                out.append(_html.escape(token.get("raw", ""), quote=False))
+                out.append(self.text(token.get("raw", "")))
             else:
                 raise ValueError("the editor has no form for %s" % kind)
         return "".join(out)
@@ -424,6 +451,13 @@ class _Renderer:
             return ' width="%d"' % width
         natural = width_of(local_path(url, self.base))
         return (' width="%d"' % dialect.MAX_IMAGE_DISPLAY) if natural > dialect.MAX_IMAGE_DISPLAY else ""
+
+    def text(self, raw):
+        """Note text as the HTML that shows it. A character Qt keeps for
+        its own structure is shown too, and reported (dialect)."""
+        if dialect.RESERVED_CHARACTERS.search(raw):
+            self.cannot_keep(RESERVED)
+        return _html.escape(raw, quote=False)
 
     def span(self, style, body):
         return '<span style="%s">%s</span>' % (style, body)

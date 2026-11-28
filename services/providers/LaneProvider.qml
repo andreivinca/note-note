@@ -15,7 +15,7 @@ Item {
   // The keys of this provider's config entry that are its settings, each a
   // property whose initial value is the default, and the ones among them a
   // running instance takes in place with a rebuild rather than being
-  // replaced for (PROVIDERS.md).
+  // replaced for (docs/providers.md).
   property var settings: []
   property var liveSettings: []
 
@@ -30,7 +30,7 @@ Item {
   // A save is a request against the backend, paced and counted against a
   // budget, so the typing is let settle first: long enough that a sentence
   // is one request rather than one per word (noteEdited / saveRequested,
-  // PROVIDERS.md).
+  // docs/providers.md).
   signal saveRequested(string path)
   property int savePause: 1500
   function noteEdited(path) {
@@ -46,7 +46,7 @@ Item {
 
   // The script that answers, and the lane its requests go through — keyed
   // to the backend's own budget, so one backend's throttle never reaches
-  // another (services/requests/, PROVIDERS.md). A provider with a
+  // another (services/requests/, docs/providers.md). A provider with a
   // Microsoft sign-in sets `ms` to its own account: own registration, own
   // token file, own scope.
   property string script: ""
@@ -64,9 +64,10 @@ Item {
       lane.rq = services.requests.queueFor(lane.laneKey, lane)
     }
   }
-  // A provider is destroyed and rebuilt when its settings change, and on
-  // sign-out. What it had not started yet goes with it; what is already
-  // running finishes, since its process is running either way.
+  // A provider is destroyed when a settings change replaces it or turns it
+  // off, and when the workspace lets its providers go. Its work goes with
+  // it, answered as cancelled: what it had not started, and what was
+  // running, whose process dies with it and never answers.
   Component.onDestruction: {
     if (services && services.requests) {
       services.requests.cancelOwner(lane)
@@ -98,8 +99,7 @@ Item {
 
   // One process per job, made when the job runs and destroyed when it
   // answers, so the callback travels with the process instead of living in a
-  // single `saveCb`-shaped slot that the next save would overwrite. (That
-  // slot is where a second save used to drop the first one's answer.)
+  // single slot that the next save would overwrite.
   ProcessRunner { id: scriptRunner }
   readonly property bool busy: scriptRunner.active > 0
   // One provider to a lane, so the lane's accepted writes are this one's.

@@ -12,6 +12,6 @@ Tool {
   shortcutModifiers: Qt.ControlModifier | Qt.AltModifier
 
   function execute() {
-    editor.insertHtml(editor.escapeHtml("Hello"))
+    editor.insertText("Hello")
   }
 }

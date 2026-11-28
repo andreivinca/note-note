@@ -1,29 +1,34 @@
 #!/usr/bin/env python3
 """OneNote provider (Notes.ReadWrite; optional OneDrive ordering permissions).
 
-  onenote.py list [--cached|--max-age S|--force] [--incremental] -> {"notebooks":[{id,name,userRole}],
+  onenote.py list [--cached|--max-age S|--force] -> {"notebooks":[{id,name,userRole}],
                                            "sectionGroups":[{id,name,notebook,notebookId,parentGroupId?}],
                                            "sections":[{id,name,notebook,notebookId,parentGroupId?,modified}],
                                            "sectionRanks":{id: rank},
-                                           "pages":[{id,sectionId,title,modified}]}
+                                           "pages":[{id,sectionId,title,modified}],
+                                           "pendingSections":[sectionId]}
+                                           the tree, and the pages listed so far: list-step lists the
+                                           pending sections' pages
                                            parentGroupId: the section group the section or group sits in;
                                            none for one directly in its notebook
                                            sectionRanks: a section's or group's place among its holder's
                                            children, as the last section-order pass ranked it
                                            --cached: cache only; --max-age S: cache if younger than S seconds;
-                                           --force: fetch every section, ignoring the per-section timestamps
-                                           --incremental: return the tree before fetching page lists
+                                           --force: list every section again, ignoring the per-section timestamps
   onenote.py list-step <file|->       -> one page-list response for {"sectionId", "interactive"?}
+  onenote.py section-order            -> {"sectionRanks","sectionOrderWarnings"}: the custom section order
   onenote.py reorder-pages <file|->   -> save {"sectionId", "expected", "order"} and return the inventory holding it
   onenote.py page <id> [--check]        -> {"title","body"(markdown),"editable","view"}
   onenote.py changes                    -> {"tracked":[sectionId],"changed":[sectionId]}: the sections
                                            OneDrive says changed since the last call
   onenote.py recording <src> <title>    -> {"url"}: a recording's playable file, fetched to play it
   onenote.py update <id> <file>         -> reads {"title","body","view","resolution"?}
-  onenote.py create <sectionId> <file>  -> {"ok":true,"page":{...}}
-  onenote.py delete <id>
+  onenote.py create <sectionId> <file>  -> {"ok":true,"page":{...}}: an empty page, titled by {"title"}
+  onenote.py delete <id>                -> {"ok":true}
   onenote.py create-section <notebookId|groupId> <file|->  -> {"ok":true,"section":{...}}
   onenote.py create-section-group <notebookId> <file|->  -> {"ok":true,"group":{...}}
+  onenote.py rename-section <sectionId> <file|->  -> {"ok":true,"name":...}: renames the section's .one file
+  onenote.py delete-section <sectionId>  -> {"ok":true,"pages":[...]}: deletes the section's .one file
   onenote.py rename-group <groupId> <file|->  -> {"ok":true,"name":...}: renames the group's OneDrive folder
   onenote.py delete-group <groupId>     -> {"ok":true,"pages":[...]}: deletes the group's OneDrive folder, with
                                            everything in it
@@ -31,6 +36,7 @@
   onenote.py search-step <file|->      -> index one due page, with {"preferredSections":[...]}
   onenote.py search <file|->           -> local matches for {"query":"..."}
   onenote.py clear-search <session>    -> clear text belonging to that sign-in
+  onenote.py clear-cache                -> {"ok":true}: forget the listing, the section order and the change cursor
 """
 import html as _html
 import contextlib
@@ -45,13 +51,14 @@ import msgraph  # noqa: E402
 import onenote_web  # noqa: E402
 import fileio  # noqa: E402
 import ratelimit  # noqa: E402
-from msgraph import graph, graph_raw, http, access_token, GRAPH  # noqa: E402
-from provider_io import (fail, fail_throttled, out, load_json, save_private, read_payload,  # noqa: E402
-                         TRANSIENT_STATUSES, STATE_DIR, CACHE_DIR)
+from msgraph import graph, graph_raw, access_token  # noqa: E402
+import readfile  # noqa: E402
+from provider_io import (fail, fail_throttled, out, load_json, save_private, read_payload, error_message,  # noqa: E402
+                         TRANSIENT_STATUSES, STATE_DIR, CACHE_DIR, PASTE_DIR)
 import onenote_md  # noqa: E402
 import onenote_patch  # noqa: E402
 from onenote_audio import RecordingIdentity  # noqa: E402
-from notemerge import MergeStore, StaleRemote, fingerprint, snapshot  # noqa: E402
+from notemerge import MergeRefused, MergeStore, StaleRemote, fingerprint, snapshot  # noqa: E402
 import search_index  # noqa: E402
 import notebook_inventory  # noqa: E402
 import revision_objects  # noqa: E402
@@ -129,14 +136,9 @@ def graph_err(res, status):
         message = err.get("message") or "Graph error %s" % status
         code = err.get("code")
         return "%s (error %s)" % (message, code) if code else message
-    return str(err or res or "") or "Graph error %s" % status
-
-
-# A cold listing is one request per section, so it is also the thing most
-# likely to be cut short by a throttle. Sections are written into the cache as
-# they arrive, at most this often — a bounded number of writes, and a run that
-# stops half way still leaves everything it fetched behind.
-CHECKPOINT_SECONDS = 1.5
+    # http() hands a body that is not JSON over as {"error": <its text>} —
+    # a gateway's page of HTML, say: its words, as one bounded line.
+    return error_message(err if isinstance(err, str) else "") or "Graph error %s" % status
 
 
 def cached_resource(collection, resource_id):
@@ -261,7 +263,10 @@ def collect_section_pages(section, get):
         if status != 200:
             return {"pages": found, "error": graph_err(response, status),
                     "kind": "transient" if status in TRANSIENT_STATUSES else None}
-        found.extend(page_record(page, section) for page in response.get("value", []))
+        if not isinstance(response.get("value"), list):
+            # A body cut short or empty: no word on the section's pages.
+            return {"pages": found, "error": "Microsoft returned an unreadable page listing", "kind": "transient"}
+        found.extend(page_record(page, section) for page in response["value"])
         next_url = response.get("@odata.nextLink")
         url = notebook_inventory.graph_url(next_url)
         if next_url and not url:
@@ -526,7 +531,6 @@ class Listing:
         # discovery moves it: a section refreshed or a listing completed
         # afterwards is no newer than the inventory its stamps came from.
         self.fetched = cache.get("fetched", 0) if isinstance(cache.get("fetched"), (int, float)) else 0
-        self.last_write = 0.0
 
     def stale(self, sct, force):
         if force:
@@ -602,17 +606,6 @@ class Listing:
                       "inventoryVersion": INVENTORY_VERSION,
                       "pageMetadataVersion": PAGE_METADATA_VERSION,
                       "inventoryComplete": complete})
-        self.last_write = time.monotonic()
-
-    def commit(self, complete):
-        """Checkpoint a full listing only while its cache snapshot is current."""
-        with listing_lock():
-            latest = load_listing() or {}
-            if (latest.get("pageRevision", "") != self.revision
-                    or latest.get("pageListSerial", 0) != self.serial):
-                raise msgraph.GraphError("The notebook inventory changed — retry the listing", kind="transient")
-            self.revision = uuid.uuid4().hex
-            self.save(complete)
 
     def page_limit(self, section_id):
         other_pages = sum(len(self.by_section.get(section["id"], []))
@@ -662,10 +655,6 @@ class Listing:
         return (len(self.sections) < MAX_SECTIONS
                 and sum(len(self.by_section.get(sct["id"], [])) for sct in self.sections) < MAX_PAGES)
 
-    def checkpoint(self):
-        if time.monotonic() - self.last_write >= CHECKPOINT_SECONDS:
-            self.commit(False)
-
 
 def retain_missing(current, previous):
     """An incomplete inventory cannot establish that a cached item was removed."""
@@ -673,8 +662,9 @@ def retain_missing(current, previous):
     return current + [item for item in previous if item["id"] not in seen]
 
 
-def cmd_onenote_list(cached, max_age=0, force=False, incremental=False):
-    """The account's sections and pages. The custom section order is not
+def cmd_onenote_list(cached, max_age=0, force=False):
+    """The account's notebooks and sections, and the pages listed so far;
+    `list-step` lists the rest a section at a time. The custom section order is not
     established here: the listing answers the ranks the last pass left
     (remembered_ranks) and says when a pass is due - after every network
     listing, and whenever the order file no longer matches the policy or
@@ -698,7 +688,7 @@ def cmd_onenote_list(cached, max_age=0, force=False, incremental=False):
         return
     cache = c if isinstance(c, dict) else {}
     revision = cache.get("pageRevision", "")
-    discovery_progress = cache.get("notebookProgress") if incremental and not force else None
+    discovery_progress = cache.get("notebookProgress") if not force else None
     # A checkpoint is resumed only when it is of this layout: an older one
     # cannot say what it had found.
     if discovery_progress and discovery_progress.get("inventoryVersion") != INVENTORY_VERSION:
@@ -716,11 +706,11 @@ def cmd_onenote_list(cached, max_age=0, force=False, incremental=False):
             save_listing(latest)
 
     try:
-        with msgraph.background_requests() if incremental else contextlib.nullcontext():
+        with msgraph.background_requests():
             notebooks, groups, sections, warnings = notebook_inventory.discover(
                 graph, MAX_SECTIONS, MAX_LIST_BODY,
                 progress=discovery_progress,
-                checkpoint=checkpoint if incremental else None,
+                checkpoint=checkpoint,
                 cached_notebooks=cache.get("notebooks", []))
     except ratelimit.Deferred as deferred:
         with listing_lock():
@@ -742,87 +732,34 @@ def cmd_onenote_list(cached, max_age=0, force=False, incremental=False):
             out(dict(listing.answer(), inventoryReady=ready, deferred=True, retryAfter=deferred.retry_after))
         return
     except notebook_inventory.DiscoveryError as error:
-        fail(graph_err(error.response, error.status),
-             kind="transient" if error.status in TRANSIENT_STATUSES else None)
+        if error.status == 200:
+            # An answer cut short or empty: worth another attempt.
+            fail(str(error), kind="transient")
+        else:
+            fail(graph_err(error.response, error.status),
+                 kind="transient" if error.status in TRANSIENT_STATUSES else None)
     if warnings:
         notebooks = retain_missing(notebooks, cache.get("notebooks", []))[:MAX_SECTIONS]
         groups = retain_missing(groups, cache.get("sectionGroups", []))[:MAX_SECTIONS]
         sections = retain_missing(sections, cache.get("sections", []))
     sections = sections[:MAX_SECTIONS]
     discovered = time.time()
-    if incremental:
-        with listing_lock():
-            latest = load_listing() or {}
-            if latest.get("pageRevision", "") != revision:
-                answer = Listing(latest, latest.get("sections", [])).answer()
-                out(dict(answer, deferred=True, retryAfter=0.1))
-                return
-            listing = Listing(latest, sections, notebooks, groups)
-            listing.fetched = discovered
-            listing.warnings = warnings
-            listing.notebook_progress = None
-            listing.revision = uuid.uuid4().hex
-            listing.prepare_sections(refresh_pages)
-            listing.save(listing.complete())
-            out(dict(listing.answer(), cached=False, sectionOrderPending=bool(sections)))
-        return
-    token = access_token()
-    listing = Listing(cache, sections, notebooks, groups)
-    listing.fetched = discovered
-    listing.warnings = warnings
-    listing.notebook_progress = None
-    todo = [sct for sct in sections if listing.stale(sct, force)]
-
-    # Pages are listed per section: the account-wide /me/onenote/pages call
-    # refuses accounts with many sections (docs/engine-notes.md). Each call
-    # takes a couple of seconds, so the stale ones are fetched in parallel —
-    # the pacer holds the total to four requests in flight.
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-
-    # All workers use the already-validated token snapshot. Optional ordering
-    # cannot change it or impose a cooldown on this normal OneNote lane.
-    def get(url):
-        return http("GET", url if url.startswith("http") else GRAPH + url,
-                    headers={"Authorization": "Bearer " + token, "Accept": "application/json"},
-                    max_bytes=MAX_LIST_BODY, retry_policy=msgraph.RetryPolicy.NEVER)
-
-    if todo:
-        error, error_kind = "", None
-        try:
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                futures = {pool.submit(collect_section_pages, sct, get): sct for sct in todo}
-                for future in as_completed(futures):
-                    result = future.result()
-                    if result.get("error"):
-                        if result.get("kind") == "transient":
-                            error, error_kind = result["error"], result["kind"]
-                            break
-                        section = futures[future]
-                        warnings.append(section["notebook"] + " › " + section["name"] + ": " + result["error"])
-                        listing.retain_pages(section["id"], result.get("pages", []))
-                        continue
-                    listing.record(futures[future], result["pages"])
-                    listing.checkpoint()
-        except (ratelimit.Throttled, msgraph.GraphError):
-            # Keep what did arrive: the sections stored here are skipped by
-            # their own stamp next time, so the run after the cooldown fetches
-            # only the tail instead of spending the budget again from scratch.
-            listing.commit(False)
-            raise
-        if error:
-            # Whatever went wrong, what did arrive is kept first — the same
-            # bargain the `Throttled` path above makes, and the reason a run
-            # after a failure fetches only the tail.
-            listing.commit(False)
-            fail(error, kind=error_kind)
-
-    complete = listing.complete()
-    listing.commit(complete)
-    out({"sections": sections, "notebooks": notebooks, "sectionGroups": groups, "pages": listing.pages(),
-         "sectionRanks": remembered_ranks(order), "cached": False,
-         "listingWarnings": warnings,
-         "inventoryComplete": complete and listing.within_limits(),
-         "sectionOrderPending": bool(sections)})
+    # The pages are listed a section at a time, by `list-step`: this answers
+    # the tree first, with the sections still to list as `pendingSections`.
+    with listing_lock():
+        latest = load_listing() or {}
+        if latest.get("pageRevision", "") != revision:
+            answer = Listing(latest, latest.get("sections", [])).answer()
+            out(dict(answer, deferred=True, retryAfter=0.1))
+            return
+        listing = Listing(latest, sections, notebooks, groups)
+        listing.fetched = discovered
+        listing.warnings = warnings
+        listing.notebook_progress = None
+        listing.revision = uuid.uuid4().hex
+        listing.prepare_sections(refresh_pages)
+        listing.save(listing.complete())
+        out(dict(listing.answer(), cached=False, sectionOrderPending=bool(sections)))
 
 
 def cmd_list_step(payload):
@@ -881,15 +818,19 @@ def cmd_list_step(payload):
                 or not listing.stale(section, False)):
             out(listing.answer())
             return
-        if status != 200:
+        # A 200 whose body is cut short or empty says nothing of the
+        # section's pages, no more than a failed request does.
+        listed = status == 200 and isinstance(response.get("value"), list)
+        if not listed:
             listing.progress[sid] = dict(progress, modified=section.get("modified", ""),
                                          retryAt=time.time() + 300)
             listing.save(False)
-            out(dict(listing.answer(), listingError=graph_err(response, status)))
+            error = graph_err(response, status) if status != 200 else "Microsoft returned an unreadable page listing"
+            out(dict(listing.answer(), listingError=error))
             return
         found = progress.get("pages", [])
         seen = {page["id"] for page in found}
-        for page in response.get("value", []):
+        for page in response["value"]:
             if page["id"] not in seen:
                 found.append(page_record(page, section))
                 seen.add(page["id"])
@@ -996,11 +937,11 @@ IMAGE_INDEX = os.path.join(ONENOTE_IMG_DIR, "index.json")
 AUDIO_INDEX = os.path.join(ONENOTE_AUDIO_DIR, "index.json")
 
 
-def remember_images(page_id, images, complete):
-    """What the load saw: where each image came from, and whether it got them
-    all. A page whose images could not all be fetched (a throttled account, a
-    dropped connection) must not be written back — the note in the editor is
-    missing a picture, and saving it would take that picture off the page."""
+def remember_images(images):
+    """What the load saw: where each cached image came from, so a save can
+    hand OneNote the same resource back (known_image). A page whose images
+    could not all be fetched opens read-only, and a save refuses one that
+    reads so (cmd_onenote_update): the editor would be missing a picture."""
     index = load_json(IMAGE_INDEX, {})
     files = index.get("files", {})
     for img in images:
@@ -1009,16 +950,11 @@ def remember_images(page_id, images, complete):
             files[name] = {"src": img.get("src", ""), "width": img.get("width", 0)}
     # Entries whose file is gone are dead weight; the cache prunes itself.
     files = {k: v for k, v in files.items() if os.path.exists(os.path.join(ONENOTE_IMG_DIR, k))}
-    pages = index.get("pages", {})
-    pages.pop(page_id, None)
-    pages[page_id] = {"complete": bool(complete)}
-    while len(pages) > 500:                      # oldest first; bound the file
-        pages.pop(next(iter(pages)))
     # An editor can still reference a staged paste while the next save reads
     # the page. Keep its resource alias so that read cannot cause a re-upload.
     staged = {path: entry for path, entry in index.get("staged", {}).items() if os.path.isfile(path)}
     staged = dict(list(staged.items())[-128:])
-    save_private(IMAGE_INDEX, {"files": files, "pages": pages, "staged": staged})
+    save_private(IMAGE_INDEX, {"files": files, "staged": staged})
 
 
 def file_path_of(url):
@@ -1275,46 +1211,12 @@ def fetch_page_resource(src, max_bytes, budget):
     # forty of them is what a picture-heavy page costs, and that is most of
     # a minute's budget on its own. One that fails leaves the page loading
     # all the same — an image shows its alt text, a recording its
-    # unavailable player — and keeps a save from writing the page back
-    # (remember_images, read_page).
+    # unavailable player — and opens the page read-only, so no save writes
+    # it back without the picture (Converter.inline, cmd_onenote_update).
     data = msgraph.download(src, max_bytes, budget.until())
     if data is not None:
         budget.used += 1
     return data
-
-
-def cmd_onenote_pages(section_ids):
-    """Pages of a few sections (one request each) — for cheap refreshes."""
-    section_ids = section_ids[:10]
-    cache = load_listing() or {}
-    sections = {section["id"]: section for section in cache.get("sections", [])}
-    found = []
-
-    def get(url):
-        return graph("GET", url, max_bytes=MAX_LIST_BODY)
-
-    for sid in section_ids:
-        result = collect_section_pages(sections.get(sid, {"id": sid}), get)
-        if result.get("error"):
-            fail(result["error"], kind=result.get("kind"))
-        found.extend(result["pages"])
-    if len(found) > MAX_PAGES:
-        fail("The page listing limit was reached")
-    with listing_lock():
-        c = load_listing()
-        if c:
-            if (c.get("pageRevision", "") != cache.get("pageRevision", "")
-                    or c.get("pageListSerial", 0) != cache.get("pageListSerial", 0)):
-                raise msgraph.GraphError("The notebook inventory changed — retry the listing", kind="transient")
-            pages = [p for p in c.get("pages", []) if p["sectionId"] not in section_ids] + found
-            if len(pages) > MAX_PAGES:
-                fail("The page listing limit was reached")
-            c["pages"] = pages
-            for sid in section_ids:
-                c.get("sectionProgress", {}).pop(sid, None)
-            invalidate_page_lists(c)
-            save_listing(c)
-    out({"sections": section_ids, "pages": found, "pageListSerial": (c or {}).get("pageListSerial", 0)})
 
 
 def normalize_note(note):
@@ -1414,7 +1316,7 @@ def read_page(page_id, check=False):
         lambda src, local, title, identifier: identity.resolve(local, identifier))
     if any(not recording["local"] for recording in result["recordings"]):
         result["reason"] = "A recording on this page has no OneNote resource, so the page is read-only."
-    remember_images(page_id, result["images"], result["editable"])
+    remember_images(result["images"])
     remember_recordings(result["recordings"])
     remember_search(page_id, html, ticket)
     if unread:
@@ -1463,6 +1365,16 @@ AUDIO_MIME_BY_SUFFIX = {".3gp": "video/3gpp", ".3gpp": "video/3gpp", ".m4a": "au
                         ".flac": "audio/flac", ".webm": "audio/webm"}
 
 
+def uploadable(path):
+    """May a save send the file at `path` to OneNote? Only one this app put
+    there itself: a picture or recording cached from OneNote, or a paste the
+    host staged. A note names its media by file:// URL, and the note's text
+    comes from the page, so the page could otherwise name any file of the
+    user's (docs/security.md)."""
+    folder = os.path.dirname(os.path.abspath(path))
+    return folder in {os.path.abspath(directory) for directory in (ONENOTE_IMG_DIR, ONENOTE_AUDIO_DIR, PASTE_DIR)}
+
+
 class Uploads:
     """The media a save has to carry, and the rules about how much.
 
@@ -1471,7 +1383,7 @@ class Uploads:
     limit includes those bytes, so both the count and total size are bounded.
     """
 
-    def __init__(self, upload_known=False, recordings=()):
+    def __init__(self, recordings=()):
         self.parts = []          # [(part name, mime, bytes)]
         self.staged = {}         # part name -> local file and durable data-id
         self.bytes = 0
@@ -1480,17 +1392,13 @@ class Uploads:
         self.recordings = {item["src"]: item for item in recordings}
         self.recording_instances = {item["id"]: item for item in recordings if item.get("id")}
         self.audio_paths = {item["src"]: item["local"] for item in recordings}
-        # A new page owns no existing resources; creation uploads all media.
-        self.upload_known = upload_known
 
     def ref(self, url, alt):
         """(src for the <img>, width) — the resolver onenote_md renders with."""
         known = known_image(url)
-        if known and not self.upload_known:
+        if known:
             self.image_paths[known.get("src", "")] = url
             return known.get("src", ""), known.get("width", 0)
-        if known:
-            return self.part(file_path_of(url), "image/png", known.get("width", 0))
         if url.startswith(("https://", "http://")):
             return url, 0                       # a public image OneNote fetches itself
         if not url.startswith("file://"):
@@ -1514,7 +1422,7 @@ class Uploads:
         if not mime or not re.fullmatch(r"audio/[a-z0-9.+-]+|video/3gpp", mime):
             self.error = self.error or "this recording's audio format cannot be saved to OneNote"
             return ""
-        if recording and not self.upload_known:
+        if recording:
             source = recording["src"]
             self.audio_paths[source] = url
         else:
@@ -1544,9 +1452,12 @@ class Uploads:
         if len(self.parts) >= MAX_UPLOAD_PARTS:
             self.error = self.error or "only %d media files can go up in one save" % MAX_UPLOAD_PARTS
             return "", 0
+        if not uploadable(path):
+            self.error = self.error or "this %s was not pasted here or loaded from OneNote, so it cannot be saved to OneNote" % label
+            return "", 0
         try:
-            with open(path, "rb") as f:
-                data = f.read(MAX_UPLOAD + 1)
+            with readfile.open_regular(path) as handle:
+                data = readfile.read_bytes(handle, MAX_UPLOAD + 1, time.monotonic() + readfile.DEADLINE)
         except OSError:
             data = b""
         if not data:
@@ -1635,19 +1546,6 @@ def patch_page(url, commands, parts):
     repeatable = not parts and all(command["action"] == "replace" for command in commands)
     policy = msgraph.RetryPolicy.RESTART if repeatable else msgraph.RetryPolicy.NEVER
     return graph_raw("PATCH", url, body, content_type, max_bytes=MAX_PAGE_HTML, retry_policy=policy)
-
-
-def wrap_runs(runs):
-    """Group text for a new page, with media beside the text containers."""
-    out = []
-    for run in runs:
-        if run["kind"] in {"image", "audio"}:
-            out.append(run["html"])
-        else:
-            out.append("<div>%s</div>" % run["html"])
-    return "".join(out) or "<div><p></p></div>"
-
-
 
 
 def remove_blank_lines(page_id, runs):
@@ -1820,10 +1718,35 @@ def cmd_onenote_update(page_id, path):
             journal.commit(dict(note, title=remote["title"]), accepted_fields=("body",))
             warning = write_title(page_id, note["title"])
             if warning:
-                out({"error": warning})
+                # Some older pages refuse every title write
+                # (docs/engine-notes.md): the body is saved, and the page
+                # keeps its own title. The draft gives the title up, so the
+                # page opens as OneNote has it, and a title typed again is
+                # asked for again.
+                saved = journal.withdraw()
+                out(dict(saved, ok=True, merged=True, warning=warning))
                 return
+            remember_title(page_id, note["title"])
         saved = journal.commit(note)
         out(dict(saved, ok=True, merged=normalize_note(payload) != snapshot(saved)))
+
+
+def remember_title(page_id, title):
+    """A page's new title in the cached listing, as create and delete keep
+    the pages there, so a listing read from the cache shows the title the
+    page has now. No listing is invalidated for it: a title is saved as it
+    is typed, and each invalidation would start a notebook discovery under
+    way over. A listing step that read the page before the title was
+    written may still store the old one, until the section is listed again."""
+    with listing_lock():
+        cache = load_listing(None)
+        if not cache:
+            return
+        listed = [page for page in cache.get("pages", []) if page.get("id") == page_id]
+        for page in listed:
+            page["title"] = title
+        if listed:
+            save_listing(cache)
 
 
 def cmd_onenote_create(section_id, path):
@@ -1832,34 +1755,17 @@ def cmd_onenote_create(section_id, path):
     # read must not leave a newly created page behind an apparent failure.
     merge_account()
     payload = read_payload(path) or {}
+    # A page is made empty, and what is typed into it is saved by `update`
+    # (Provider.qml, finishCreation): a body here would be written nowhere.
+    if payload.get("body"):
+        fail("a page is created empty; its text is saved once it exists")
     title = _html.escape(payload.get("title", "") or "")
-    # A brand-new page has no resources of its own to keep, so everything the
-    # note shows goes up as bytes — never as a reference OneNote would copy.
-    _recording_budget.start()
-    uploads = Uploads(upload_known=True)
-    runs = onenote_md.markdown_to_runs(payload.get("body", ""), uploads.ref, uploads.audio_ref)
-    if uploads.error:
-        fail(uploads.error)
-    html = "<!DOCTYPE html><html><head><title>%s</title></head><body>%s</body></html>" % (title, uploads.render_uploads(wrap_runs(runs)))
-    if uploads.parts:
-        # A page created with media is a multipart POST: the HTML is the
-        # "Presentation" part and each media file has one of its own.
-        boundary = "NoteNotePart" + uuid.uuid4().hex
-        body = [("--%s\r\nContent-Disposition: form-data; name=\"Presentation\"\r\n"
-                 "Content-Type: text/html\r\n\r\n%s\r\n" % (boundary, html)).encode()]
-        for name, mime, data in uploads.parts:
-            body.append(("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n"
-                         "Content-Type: %s\r\n\r\n" % (boundary, name, mime)).encode())
-            body.append(data + b"\r\n")
-        body.append(("--%s--\r\n" % boundary).encode())
-        content_type, payload_bytes = "multipart/form-data; boundary=" + boundary, b"".join(body)
-    else:
-        content_type, payload_bytes = "application/xhtml+xml", html.encode()
+    html = "<!DOCTYPE html><html><head><title>%s</title></head><body><div><p></p></div></body></html>" % title
     # A 502 or a 504 is the gateway losing the answer to a page Graph may
     # already have made; re-running would leave the user with two or three.
     section = cached_resource("sections", section_id)
     endpoint = notebook_inventory.graph_url(section.get("pagesUrl")) or resource_url("sections", section_id) + "/pages"
-    status, res = graph_raw("POST", endpoint, payload_bytes, content_type,
+    status, res = graph_raw("POST", endpoint, html.encode(), "application/xhtml+xml",
                             max_bytes=MAX_PAGE_HTML, retry_policy=msgraph.RetryPolicy.NEVER)
     if status not in (200, 201):
         try:
@@ -1890,7 +1796,7 @@ def cmd_onenote_create(section_id, path):
     except (OSError, ValueError):
         pass
     with merge_store(page["id"]) as journal:
-        note = journal.open({"title": page["title"], "body": payload.get("body", "")})
+        note = journal.open({"title": page["title"], "body": ""})
     out({"ok": True, "page": page, "note": note, "pageListSerial": c["pageListSerial"]})
 
 
@@ -2274,15 +2180,13 @@ def main(argv):
                 age = int(argv[argv.index("--max-age") + 1])
             except (IndexError, ValueError):
                 age = 0
-        cmd_onenote_list("--cached" in argv[2:], age, "--force" in argv[2:], "--incremental" in argv[2:])
+        cmd_onenote_list("--cached" in argv[2:], age, "--force" in argv[2:])
     elif cmd == "list-step" and len(argv) >= 3:
         cmd_list_step(argv[2])
     elif cmd == "section-order":
         cmd_section_order()
     elif cmd == "reorder-pages" and len(argv) >= 3:
         cmd_reorder_pages(argv[2])
-    elif cmd == "pages" and len(argv) >= 3:
-        cmd_onenote_pages(argv[2:])
     elif cmd == "page" and len(argv) >= 3:
         cmd_onenote_page(argv[2], "--check" in argv[3:])
     elif cmd == "changes":
@@ -2324,7 +2228,7 @@ def main(argv):
                 pass
         out({"ok": True})
     else:
-        fail("usage: onenote.py list [--cached|--max-age S|--force]|section-order|reorder-pages <file|->|page <id>|changes|recording <src> <title>|update <id> <file>|create <sectionId> <file>|delete <id>|create-section <notebookId|groupId> <file>|create-section-group <notebookId> <file>|rename-section <sectionId> <file>|delete-section <sectionId>|rename-group <groupId> <file>|delete-group <groupId>|clear-cache", 2)
+        fail("usage: onenote.py <command> — the commands are listed at the head of onenote.py", 2)
 
 
 def run(argv):
@@ -2337,6 +2241,8 @@ def run(argv):
         fail(str(error), kind=error.kind)
     except StaleRemote:
         fail("OneNote is still syncing the previous save — try again shortly", kind="transient")
+    except MergeRefused as refused:
+        fail(str(refused))
     except ratelimit.Throttled as t:
         fail_throttled(t)
     except ratelimit.Deferred as deferred:

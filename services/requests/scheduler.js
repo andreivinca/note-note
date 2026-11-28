@@ -28,9 +28,10 @@
 // through — if the service is still busy it simply says so again.
 var THROTTLE_BACKOFF = [10000, 20000, 40000, 60000]
 // A transient failure is one job's problem, not the lane's: only that job
-// waits, and only so many times.
-var TRANSIENT_BACKOFF = [2500, 5000, 10000]
-var MAX_TRANSIENT = 3
+// waits, once for each pause here, and the answer after the last pause is
+// delivered whatever it says. A throttle's re-run spends none of them: it
+// is the lane's park, not this job failing.
+var TRANSIENT_BACKOFF = [2500, 5000]
 
 function makeState() {
   return {
@@ -89,6 +90,7 @@ function enqueue(state, opts) {
     start: opts.start || null,
     settled: opts.settled ? [opts.settled] : [],
     attempts: 0,
+    transientRetries: 0,
     notBefore: 0,
     token: 0
   }
@@ -207,9 +209,9 @@ function onResult(state, job, result, nowMs) {
     return { action: "park", at: state.cooldownUntil }
   }
 
-  if (kind === "transient" && job.attempts < MAX_TRANSIENT) {
-    var pause = TRANSIENT_BACKOFF[Math.min(job.attempts - 1, TRANSIENT_BACKOFF.length - 1)]
-    job.notBefore = nowMs + pause
+  if (kind === "transient" && job.transientRetries < TRANSIENT_BACKOFF.length) {
+    job.notBefore = nowMs + TRANSIENT_BACKOFF[job.transientRetries]
+    job.transientRetries++
     state.jobs.unshift(job)
     return { action: "retryAt", at: job.notBefore }
   }
@@ -243,9 +245,12 @@ function setPaused(state, paused) {
   return dropped
 }
 
-// A provider being destroyed. In-flight jobs are left to finish — the process
-// is already running and its callbacks travel with it — and only what has not
-// started is dropped. Returns the dropped jobs.
+// An owner giving up its work: a provider being destroyed, or one whose
+// account just signed out. Everything it has queued or running is dropped,
+// and a running job's own answer, should it still come, carries a token
+// that no longer matches and is ignored: a destroyed provider's process
+// goes with it and never answers, and a signed-out one's answer is for an
+// account that has left. Returns the dropped jobs.
 function cancelOwner(state, owner) {
   var kept = [], dropped = [], i
   for (i = 0; i < state.jobs.length; i++) {
@@ -256,6 +261,16 @@ function cancelOwner(state, owner) {
     }
   }
   state.jobs = kept
+  var running = []
+  for (i = 0; i < state.running.length; i++) {
+    if (state.running[i].owner === owner) {
+      state.running[i].token = 0
+      dropped.push(state.running[i])
+    } else {
+      running.push(state.running[i])
+    }
+  }
+  state.running = running
   var at = state.owners.indexOf(owner)
   if (at >= 0) {
     state.owners[at] = null  // stop holding a destroyed object

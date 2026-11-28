@@ -31,4 +31,9 @@ bool sameContainer(const QTextBlock &left, const QTextBlock &right);
 // HTML (NoteNoteDialect::BLANK_PARAGRAPH).
 bool isEmptyBlock(const QTextBlock &block);
 
+// A heading to the dialect: Qt's heading tag, or text in a font size, which
+// the reader takes for a heading before it looks for a quote
+// (qthtml/reader.py, heading_level). Only headings are written sized.
+bool isHeading(const QTextBlock &block);
+
 }

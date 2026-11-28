@@ -34,7 +34,6 @@ Item {
   // switched, the submenu dims them.
   property var providers: []
   property bool providersSwitchable: true
-  property color background: Colors.menu.background
   property color foreground: Colors.menu.text
   property color accent: Colors.accent
   property string fontFamily: Style.font.menuFamily
@@ -204,7 +203,6 @@ Item {
       width: Math.min(Style.space(220), Math.max(Style.space(140), root.width * 0.24))
       height: implicitHeight
       filterText: root.filterText
-      background: root.background
       foreground: root.foreground
       accent: root.accent
       fontFamily: root.fontFamily
@@ -270,6 +268,9 @@ Item {
         // pixels further right, and a menu growing that way would run off it.
         x: menuButton.width - width
         y: menuButton.height + Style.spacing.xs
+        // A press on the button is the button's: it closes the menu by its
+        // click, rather than the press closing it and the click reopening it.
+        closePolicy: QQC.Popup.CloseOnEscape | QQC.Popup.CloseOnPressOutsideParent
         onClosed: providerMenu.close()
 
         padding: popupStyle.padding + Border.width(popupStyle.borderSpec)

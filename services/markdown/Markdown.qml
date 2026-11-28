@@ -32,11 +32,13 @@ Item {
   // brushes and survive saving.
   property string link: "#4282d7"
 
-  // A quote's ink and the slab behind a code block, both set by the host
-  // from the theme (Workspace.qml). Neither reaches disk: the quote's meaning is
-  // its margins (its bar is drawn by the editor, over the document, and its
-  // ink is the display highlighter's), the code block's is its monospace
-  // runs on *a* block background, which the writer does paint.
+  // A quote's ink, set by the host from the theme (Workspace.qml), and the
+  // code block's marker background, which the host passes as the dialect's
+  // own transparent marker (Workspace.qml, codeBackgroundColour). Neither
+  // reaches disk: the quote's meaning is its margins (its bar is drawn by the
+  // editor, over the document, and its ink is the display highlighter's),
+  // the code block's is its monospace runs on *a* block background, which
+  // the writer states and the editor draws as a slab (qthtml/dialect.py).
   property string quoteInk: "#9399b2"
   property string codeBackground: "transparent"
 
@@ -46,12 +48,15 @@ Item {
   // monospace span before it looks at a colour.
   property string codeChip: "transparent"
 
-  // Markdown -> HTML for `TextEdit.text`.  callback(html, ok)
+  // Markdown -> HTML for `TextEdit.text`.  callback(html, ok, reason)
   //
   // `ok` is false when the converter failed, and only then. A caller that
   // cannot tell a failure from an empty note puts the empty one in the
   // editor, and autosave writes it back over the note — so the answer is
   // framed (see run), and an empty note is `{"html": ""}`, not nothing.
+  // `reason` is why the note must open read-only — what in it the editor
+  // cannot write back, in the status line's words — and "" when it can be
+  // edited.
   //
   // `base` (optional) is the note's own directory, for notes that name their
   // images by a relative path (local notebooks): it is how the converter
@@ -59,7 +64,7 @@ Item {
   // ride on argv.
   function toHtml(markdown, callback, base) {
     if (!markdown) {
-      callback("", true)
+      callback("", true, "")
       return
     }
     run(["to-html", "--highlight", root.highlight,
@@ -68,18 +73,18 @@ Item {
         markdown, function(answer) {
       if (!answer || typeof answer.html !== "string") {
         console.warn("note-note: could not render the note")
-        callback("", false)
+        callback("", false, "")
         return
       }
-      callback(answer.html, true)
+      callback(answer.html, true, typeof answer.reason === "string" ? answer.reason : "")
     })
   }
 
   // HTML from `getFormattedText()` -> Markdown.  callback(markdown, map)
   //
   // `map.blocks[i]` is the document block Markdown line `i` came from, which
-  // is how the toolbar finds the line the caret is on; `map.count` is how many
-  // blocks the document has. `map.ok` is false when the converter failed, and
+  // is how the toolbar finds the line the caret is on. `map.ok` is false when
+  // the converter failed, and
   // only then — an empty answer is not a failure: a note holding one blank
   // line converts to no Markdown at all, and that is the truth about it.
   //
@@ -89,7 +94,7 @@ Item {
   // content, so it may ride on argv.
   function toMarkdown(html, callback, base, asText) {
     if (!html) {
-      callback("", { blocks: [], kinds: [], count: 0, note: "", ok: true })
+      callback("", { blocks: [], kinds: [], note: "", ok: true })
       return
     }
     var args = ["to-markdown"].concat(base ? ["--base", base] : [])
@@ -99,11 +104,11 @@ Item {
     run(args, html, function(answer) {
       if (!answer || typeof answer.markdown !== "string" || typeof answer.note !== "string") {
         console.warn("note-note: could not read the editor's document")
-        callback("", { blocks: [], kinds: [], count: 0, note: "", ok: false })
+        callback("", { blocks: [], kinds: [], note: "", ok: false })
         return
       }
       callback(answer.markdown, { blocks: answer.blocks || [], kinds: answer.kinds || [],
-                                  count: answer.count || 0, note: answer.note, ok: true })
+                                  note: answer.note, ok: true })
     })
   }
 

@@ -47,6 +47,14 @@ function run(verify) {
   verify(!label(conflict, commands[0].id) && !label(conflict, commands[1].id) && conflict.diagnostics.length === 2,
     "overlapping plugin conflicts disable both complete bindings")
   verify(!match(compile(tied.slice().reverse()), "Ctrl+Alt+E", "editor"), "discovery order does not pick a winner")
+  // A context is a package's label: one an object answers for itself is
+  // unknown like any other and costs that one binding.
+  var objectNames = ["constructor", "toString", "__proto__", "hasOwnProperty"]
+  objectNames.forEach(function(context) {
+    var odd = compile([binding(commands[0].id, "Ctrl+Alt+E", context), binding(commands[1].id, "Ctrl+Alt+J")])
+    verify(!label(odd, commands[0].id) && match(odd, "Ctrl+Alt+J") === commands[1].id && odd.diagnostics.length === 1,
+      "a binding in context " + context + " costs that binding only")
+  })
   var separate = compile([binding(commands[0].id, "Ctrl+Alt+E", "page"), binding(commands[1].id, "Ctrl+Alt+E", "editor")])
   verify(match(separate, "Ctrl+Alt+E", "page") === commands[0].id && match(separate, "Ctrl+Alt+E", "editor") === commands[1].id,
     "non-overlapping scopes share a key")

@@ -64,7 +64,7 @@ def writable_notebook(notebook):
 
     Their files live in the owner's personal OneDrive, which the account
     reaches when it owns the notebook or may edit it. Provider.qml's
-    pageOrderingNotebook() offers drags on the same terms.
+    sectionFileWritable() offers its writes on the same terms.
     """
     return (str(notebook.get("userRole", "")).lower() in EDITOR_ROLES
             and bool(PERSONAL_ID.fullmatch(str(notebook.get("id", "")))))

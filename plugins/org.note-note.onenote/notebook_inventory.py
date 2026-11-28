@@ -57,9 +57,14 @@ def personal_notebook_id(item):
     return "0-" + item_id
 
 
+# The tasks whose answer is a Graph collection: {"value": [...], "@odata.nextLink"?}.
+LISTINGS = ("notebooks", "sections", "sectionGroups", "recent")
+
+
 class DiscoveryError(Exception):
     def __init__(self, status, response):
-        super().__init__("Could not list notebooks (HTTP %s)" % status)
+        super().__init__("Could not list notebooks (HTTP %s)" % status if status != 200
+                         else "Could not list notebooks: Microsoft returned an unreadable list")
         self.status = status
         self.response = response
 
@@ -327,7 +332,10 @@ class Discovery:
         # Keep the task until the request returns. A Deferred or network
         # failure therefore resumes this URL, including share verification.
         status, response = graph("GET", url, max_bytes=max_bytes)
-        if status != 200 and task.get("required"):
+        # A 200 whose body is cut short or empty is no listing: it says
+        # nothing of what the account or notebook holds.
+        answered = status == 200 and (task["kind"] not in LISTINGS or isinstance(response.get("value"), list))
+        if not answered and task.get("required"):
             raise DiscoveryError(status, response)
         self.state["tasks"].pop(0)
         self.visited.add(url)
@@ -342,6 +350,8 @@ class Discovery:
             return
         if status != 200:
             self.warn(task["label"], "could not retrieve the list (HTTP %s)" % status)
+        elif not answered:
+            self.warn(task["label"], "Microsoft returned an unreadable list")
         else:
             self.response(task, response)
 

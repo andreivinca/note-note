@@ -20,8 +20,7 @@ LaneProvider {
   readonly property bool canDelete: true
   readonly property bool canReorder: false
   readonly property bool canCreateSection: false
-  readonly property var microsoftScopes: []
-  // Formatting tools this provider can store (see PROVIDERS.md). No table:
+  // Formatting tools this provider can store (see docs/providers.md). No table:
   // Notion tables are not representable as Markdown tables here.
   readonly property var tools: ["bold", "italic", "underline", "strikeout", "highlight", "code",
                                 "h1", "h2", "h3", "p", "ul", "ol", "todo", "indent", "outdent",
@@ -36,7 +35,9 @@ LaneProvider {
   property bool configured: false
   property string workspace: ""
   property var pages: []          // [{ id, title, parent, edited }]
-  property var bodies: ({})       // id -> { title, body, editable }
+  // A page's text as last read or saved here, served again while the
+  // page's edit time is still `version`.
+  property var bodies: ({})       // id -> { title, body, editable, reason, version }
   // The integration the runs are made under (notion.py, SESSION_ENV): a new
   // one with every new secret. Each run carries it, and an answer that lands
   // after another has taken its place is refused (LaneProvider).
@@ -69,7 +70,7 @@ LaneProvider {
     return null
   }
 
-  // A page's right-click menu (PROVIDERS.md, `menu`): the app's own delete.
+  // A page's right-click menu (docs/providers.md, `menu`): the app's own delete.
   readonly property var noteMenu: [{ id: "delete", title: "Delete", icon: "󰆴", command: "deleteNote" }]
 
   function rebuild() {
@@ -187,10 +188,11 @@ LaneProvider {
           }
           return
         }
-        var pg2 = root.pageAt(path), ver = pg2 ? pg2.edited || "" : ""
+        // The page's own edit time, read with its blocks: a listing that
+        // lands meanwhile may already name a later one.
         var b = root.bodies
         var loaded = { title: r.title || "", body: r.body || "", editable: r.editable === true,
-                       reason: r.reason || "", version: ver }
+                       reason: r.reason || "", version: r.edited || "" }
         b[root.idOf(path)] = loaded
         root.bodies = b
         if (cb) {
@@ -202,9 +204,9 @@ LaneProvider {
   // The model follows the backend, never runs ahead of it: a page's title
   // and body change here when Notion has taken them, and a page leaves here
   // when Notion has removed it. The host keeps the draft of a save in
-  // flight (services/notes/NoteSession.qml), so nothing waits on this — but
-  // a model that moved first served a failed save's text as the page, and
-  // showed a failed delete as done.
+  // flight (services/notes/NoteSession.qml), so nothing waits on this; a
+  // model that moved first would serve a failed save's text as the page,
+  // and show a failed delete as done.
   function save(path, title, body, cb) {
     if (!root.rq) {
       if (cb) {
@@ -223,17 +225,25 @@ LaneProvider {
           }
           return
         }
-        if (!r.error) {
-          var b = root.bodies
-          b[id] = { title: title, body: body, editable: true, version: "" }
-          root.bodies = b
-          root.pages = root.pages.map(function(page) {
-            return page.id === id ? { id: id, title: title, parent: page.parent, edited: page.edited } : page
-          })
-          rebuild()
+        if (r.error) {
+          if (cb) {
+            cb({ error: r.error })
+          }
+          return
         }
+        // The page's edit time as this save left it is its version
+        // everywhere: in its row, on the text kept for it, and in the
+        // answer, so the next listing finds the page as saved here.
+        var edited = r.edited || ""
+        var b = root.bodies
+        b[id] = { title: title, body: body, editable: true, reason: "", version: edited }
+        root.bodies = b
+        root.pages = root.pages.map(function(page) {
+          return page.id === id ? { id: id, title: title, parent: page.parent, edited: edited || page.edited } : page
+        })
+        rebuild()
         if (cb) {
-          cb(r.error ? { error: r.error } : {})
+          cb({ version: edited })
         }
       })
   }
@@ -270,7 +280,9 @@ LaneProvider {
           return
         }
         root.pages = [r.page].concat(root.pages)
-        var b = root.bodies; b[r.page.id] = { title: "", body: "", editable: true }; root.bodies = b
+        var b = root.bodies
+        b[r.page.id] = { title: "", body: "", editable: true, reason: "", version: r.page.edited || "" }
+        root.bodies = b
         root.rebuild()
         if (cb) {
           cb({ path: root.pathOf(r.page.id) })

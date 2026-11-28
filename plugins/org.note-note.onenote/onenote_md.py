@@ -32,10 +32,18 @@ import audio  # noqa: E402
 TAG_PREFIX = {
     "important": "⭐ ", "question": "❓ ", "idea": "💡 ", "critical": "❗ ",
     "remember-for-later": "📌 ", "contact": "👤 ", "address": "🏠 ", "phone-number": "📞 ",
-    "web-site-to-visit": "🔗 ", "definition": "📖 ", "to-do-priority-1": "🔴 ", "to-do-priority-2": "🟡 ",
+    "web-site-to-visit": "🔗 ", "definition": "📖 ",
 }
 PREFIX_TAG = {v.strip(): k for k, v in TAG_PREFIX.items()}
-BLOCK_TAGS = {"p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "table", "tr", "td", "th", "br", "cite", "body", "html", "head", "title"}
+# The data-tag values the editor shows and a save writes back as the very
+# same tag: a checkbox, ticked or not, and one prefixed tag. Any other —
+# several tags on one element, a priority to-do, a tag this list does not
+# know, or a tag on an element that cannot carry one here — would be written
+# as another or dropped by the first edit of its text.
+KEPT_TAGS = {"to-do", "to-do:completed"} | set(TAG_PREFIX)
+TAG_REASON = "This page has a note tag that an edit here would change or lose, so it is read-only."
+# The inline elements whose note tag the reader shows (Converter.inline).
+TAGGED_INLINE = ("span", "p", "code", "font", "s", "strike", "del", "cite")
 LOSSY_TAGS = {"object", "iframe", "video", "audio", "math", "svg"}
 SHIFTED_REASON = "This page has superscript or subscript text, which cannot be edited here, so it is read-only."
 # OneNote's own paragraphs are written with zero margins; without a style it
@@ -107,6 +115,20 @@ class Converter:
         self.editable = False
         self.reason = self.reason or reason
 
+    def note_tag(self, node):
+        """The note tag `node` carries, as the editor shows it — the first of
+        several — or "" for none. A tag a save would not write back as it is
+        makes the page read-only."""
+        tag = node.attrs.get("data-tag", "")
+        if tag and tag not in KEPT_TAGS:
+            self.read_only(TAG_REASON)
+        return tag.split(",")[0].strip()
+
+    def untagged(self, node):
+        """`node` is shown without its note tag: one it carries makes the page read-only."""
+        if node.attrs.get("data-tag"):
+            self.read_only(TAG_REASON)
+
     def recording(self, node):
         """Phone recordings are often 3GP objects with a video MIME type."""
         mime = node.attrs.get("type", "").lower().split(";", 1)[0].strip()
@@ -136,6 +158,8 @@ class Converter:
     def inline(self, node):
         out = []
         for c in node.children:
+            if c.tag is not None and c.tag not in TAGGED_INLINE:
+                self.untagged(c)
             if c.tag is None:
                 out.append(escape_text(re.sub(r"\s+", " ", c.text)))
             elif _shifted(c):
@@ -159,6 +183,11 @@ class Converter:
                 out.append("[%s](%s)" % (label, escape_link_destination(href)) if href else label)
             elif c.tag == "br":
                 out.append("\n")
+            elif c.tag == "table":
+                # Inside a list item: Markdown keeps no table there, and the
+                # cells would run into the item's text.
+                self.read_only()
+                out.append(self.inline(c))
             elif c.tag == "img":
                 # The display-size rendition, not data-fullres-src: the editor
                 # shows images at their natural size.
@@ -190,8 +219,8 @@ class Converter:
                 else:
                     self.read_only()
                     out.append("[unsupported: %s]" % c.tag)
-            elif c.tag in ("span", "p", "code", "font", "s", "strike", "del", "cite"):
-                tag = c.attrs.get("data-tag", "")
+            elif c.tag in TAGGED_INLINE:
+                tag = self.note_tag(c)
                 inner = self.inline(c)
                 # OneNote writes formatting as styled spans, not <b>/<i>/<u>.
                 style = c.attrs.get("style", "").replace(" ", "").lower()
@@ -218,18 +247,14 @@ class Converter:
                 out.append(inner)
             else:
                 out.append(self.inline(c))
-        return "".join(out)
+        return _joined(out)
 
     # -- blocks --------------------------------------------------------
     def para_prefix(self, node):
-        tag = node.attrs.get("data-tag", "")
+        tag = self.note_tag(node)
         if tag.startswith("to-do"):
             return "- [x] " if tag.endswith("completed") else "- [ ] "
-        if tag in TAG_PREFIX:
-            return TAG_PREFIX[tag]
-        if tag:
-            self.read_only()
-        return ""
+        return TAG_PREFIX.get(tag, "")
 
     def block(self, node, indent=""):
         """Write a block. `indent` is where list lines start: the column of
@@ -237,10 +262,12 @@ class Converter:
         t = node.tag
         if t not in ("p", "cite", None):
             self.last = None
+        if t not in ("p", "li", None):
+            self.untagged(node)
         if t is None:
             txt = node.text.strip()
             if txt:
-                self.lines.append(re.sub(r"\s+", " ", txt))
+                self.lines.append(escape_line_start(escape_text(re.sub(r"\s+", " ", txt))))
             return
         if t in ("head", "title", "style", "script", "meta"):
             return
@@ -264,10 +291,13 @@ class Converter:
             return
         if t == "p" or t == "cite":
             text = self.inline(node).strip()
-            if t == "p" and not text and any(c.tag == "br" for c in node.children):
+            prefix = self.para_prefix(node) if t == "p" else "*"
+            if t == "p" and not text and not prefix:
+                # A paragraph holding no text is an empty line in OneNote, as
+                # a bare <br/> is: read as nothing, the paragraphs around it
+                # would run together, and an edit would write them as one.
                 self.block(Node("br"), indent)
                 return
-            prefix = self.para_prefix(node) if t == "p" else "*"
             if t == "p":
                 m = re.search(r"margin-left:\s*([\d.]+)(px|pt)", node.attrs.get("style", ""))
                 if m:
@@ -289,11 +319,19 @@ class Converter:
             return
         if t in ("h1", "h2", "h3", "h4", "h5", "h6"):
             text = self.inline(node).strip()
-            if text:
-                if self.lines and self.lines[-1] != "":
-                    self.lines.append("")
-                self.lines.append("#" * int(t[1]) + " " + text)
+            if not text:
+                # An empty heading is an empty line, as an empty paragraph is.
+                self.block(Node("br"), indent)
+                return
+            if "\n" in text:
+                # A Markdown heading is one line: the rest would be written
+                # back as a paragraph below it.
+                self.read_only()
+                text = text.replace("\n", " ")
+            if self.lines and self.lines[-1] != "":
                 self.lines.append("")
+            self.lines.append("#" * int(t[1]) + " " + text)
+            self.lines.append("")
             return
         if t in ("ul", "ol"):
             if self.has_list_styles(node):
@@ -368,8 +406,9 @@ class Converter:
         checkbox = text.startswith(("[ ] ", "[x] "))
         if not checkbox and inline_nodes and inline_nodes[0].tag is None:
             text = escape_line_start(text)
-        self.lines.append(indent + marker + text.replace("\n", " "))
         content = indent + " " * len(marker)
+        # A line break in the item is a hard break, the next line under its text.
+        self.lines.append(indent + marker + text.replace("\n", "  \n" + content))
         for s in sublists:
             self.block(s, content)
         return content
@@ -378,7 +417,13 @@ class Converter:
         # Native list items can carry tags and formatting on the li itself;
         # Graph-created items also put them on an inner span or paragraph.
         content = Node("span", node.attrs)
-        content.children = [child for child in node.children if child.tag not in ("ul", "ol")]
+        for child in node.children:
+            if child.tag in ("ul", "ol"):
+                continue
+            if child.tag == "p" and content.children:
+                # A paragraph in the item starts a line of its own.
+                content.children.append(Node("br"))
+            content.children.append(child)
         holder = Node("span")
         holder.children = [content]
         return self.inline(holder).strip()
@@ -410,6 +455,11 @@ class Converter:
         return item
 
     def table(self, node):
+        for row in htmltables.rows(node):
+            self.untagged(row)
+            for cell in row.children:
+                if cell.tag in ("td", "th"):
+                    self.untagged(cell)
         tasks = any("to-do" in child.attrs.get("data-tag", "") for child in _find_all(node, "p"))
         if self.table_depth or htmltables.structured(node) or tasks:
             rows = [[self.rich_cell(cell) for cell in row.children if cell.tag in {"td", "th"}]
@@ -466,6 +516,27 @@ class Converter:
         while out and out[-1] in ("", BLANK_PARAGRAPH):
             out.pop()
         return "\n".join(out)
+
+
+def _joined(pieces):
+    """Inline pieces as one run of Markdown. A `!` ending one piece and a `[`
+    opening the next read together as an image, which neither piece is — a
+    link after an exclamation mark would become a picture of the file it
+    names — so that `!` is escaped."""
+    text = ""
+    for piece in pieces:
+        if piece.startswith("[") and _ends_with_bang(text):
+            text = text[:-1] + "\\!"
+        text += piece
+    return text
+
+
+def _ends_with_bang(text):
+    """Does `text` end with a `!` no backslash escapes?"""
+    if not text.endswith("!"):
+        return False
+    backslashes = len(text) - 1 - len(text[:-1].rstrip("\\"))
+    return backslashes % 2 == 0
 
 
 def _shifted(node):
@@ -754,7 +825,8 @@ def _item_inline(item, image_ref=None, audio_ref=None):
             fragments = []
             for tag, content in _paragraphs(c.get("children"), image_ref, audio_ref):
                 fragments.append('<span data-tag="%s">%s</span>' % (tag, content) if tag else content)
-            parts.append(" ".join(fragments))
+            # A hard break in an item is a line break in OneNote's item.
+            parts.append("<br/>".join(fragments))
     return " ".join(parts)
 
 
@@ -955,8 +1027,8 @@ def markdown_to_runs(md, image_ref=None, audio_ref=None):
          {"kind": "image", "html": "<img …/>", "url": "file:///…"}]
 
     The element planner updates individual changed blocks and media objects.
-    Runs also group text when creating a page. Unchanged media stay outside
-    every replacement; sending one back would copy its resource.
+    Unchanged media stay outside every replacement; sending one back would
+    copy its resource.
     """
     blocks = []
     _render_blocks(hoist_images(_parse(md or "")), blocks, 0, image_ref, audio_ref)

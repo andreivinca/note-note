@@ -251,6 +251,11 @@ Window {
     }
 
     function checkProvidersMenu(editor) {
+      // The button that opens the menu closes it again.
+      mouseClick(findChild(workspace, "applicationMenu"))
+      tryVerify(function() { return shown("applicationMenu-providers") }, 5000)
+      mouseClick(findChild(workspace, "applicationMenu"))
+      tryVerify(function() { return !shown("applicationMenu-providers") }, 5000, "a second click closes the menu")
       openProvidersMenu()
       var keys = menuItem("applicationMenu-keys"), settings = menuItem("applicationMenu-settings")
       verify(menuItem("applicationMenu-providers").y < keys.y && keys.y < settings.y,
@@ -315,6 +320,13 @@ Window {
 
     function checkWorkspaceCommands(editor) {
       ShortcutChecks.run(function(value, message) { verify(value, message) })
+      // A requirement this version does not provide is not met, whatever it
+      // is called — a name every object answers for included.
+      for (var requirement of ["constructor", "toString", "valueOf", "noSuchState"]) {
+        compare(workspace.commands.unmet([requirement]),
+                "This command needs \"" + requirement + "\", which this version does not provide.")
+      }
+      compare(workspace.commands.unmet([]), "")
       var provider = workspace.providerById("local")
       var originalPath = workspace.currentPath
       var initialCount = provider.notes.length
@@ -410,10 +422,28 @@ Window {
       compare(loaded.body.trim(), originalBody.trim())
       verify(focusInside(editor), "the new note receives focus")
 
+      editor.focusEditor()
       invokeWorkspaceCommand("delete-note")
       verify(workspace.deleteConfirmOpen)
       compare(workspace.deletePath, createdPath)
       compare(provider.notes.length, initialCount + 1)
+      // Nothing under the question answers while it is asked: a key does not
+      // reach the note, and a right-click on another note's row is a click
+      // outside the card, not the row's menu.
+      verify(editor.bodyFocused, "the question leaves the keyboard in the note")
+      var typed = editor.plainText()
+      keyClick(Qt.Key_X)
+      compare(editor.plainText(), typed, "a key does not reach the note under the question")
+      verify(workspace.deleteConfirmOpen)
+      var row = findChild(workspace, "noteRow-" + originalPath)
+      verify(row !== null && row.visible, "the other note's row is listed")
+      mouseClick(row, row.width / 2, row.height / 2, Qt.RightButton)
+      wait(100)
+      verify(!shown("rowMenu-delete"), "a right-click does not open a row's menu under the question")
+      verify(!workspace.deleteConfirmOpen, "a right-click outside the card lets the question go")
+      verify(provider.notes.some(function(note) { return note.path === createdPath }))
+      invokeWorkspaceCommand("delete-note")
+      verify(workspace.deleteConfirmOpen)
       keyClick(Qt.Key_Escape)
       verify(!workspace.deleteConfirmOpen)
       verify(provider.notes.some(function(note) { return note.path === createdPath }))

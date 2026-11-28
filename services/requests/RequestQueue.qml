@@ -90,15 +90,8 @@ Item {
     }
   }
 
-  function pendingFor(owner, writesOnly) {
-    return root.queue.jobs.concat(root.queue.running).filter(function(job) {
-      return job.owner === owner && (!writesOnly || job.flush)
-    }).length
-  }
-
-  // A provider being destroyed or signed out. What has not started is
-  // answered as cancelled; what is already running is left to finish, since
-  // its process is running either way and its callbacks travel with it.
+  // A provider being destroyed or signed out: everything it has queued or
+  // running is answered as cancelled (Scheduler.cancelOwner).
   function cancelOwner(owner) {
     var dropped = Scheduler.cancelOwner(root.queue, owner)
     for (var i = 0; i < dropped.length; i++) {

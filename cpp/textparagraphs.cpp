@@ -11,22 +11,6 @@
 
 namespace {
 
-// A heading to the dialect: Qt's heading tag, or text in a font size, which
-// the reader takes for a heading before it looks for a quote
-// (qthtml/reader.py, heading_level). Only headings are written sized.
-bool isHeading(const QTextBlock &block)
-{
-    if (block.blockFormat().headingLevel() > 0) {
-        return true;
-    }
-    for (QTextBlock::iterator it = block.begin(); !it.atEnd(); ++it) {
-        if (it.fragment().charFormat().hasProperty(QTextFormat::FontSizeAdjustment)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 // A paragraph as the writer makes one (qthtml/writer.py, block_style): a
 // line height and nothing else, Qt storing no zero margin.
 QTextBlockFormat paragraphFormat()
@@ -247,7 +231,7 @@ QVariantMap TextBlocks::toggleQuote(int from, int to)
     }
     bool allQuoted = true;
     for (const QTextBlock &block : blocks) {
-        if (isHeading(block) || QTextCursor(block).currentTable()) {
+        if (TextEdits::isHeading(block) || QTextCursor(block).currentTable()) {
             return {};
         }
         allQuoted = allQuoted && NoteNoteDialect::isQuote(block.blockFormat());
@@ -352,7 +336,7 @@ QVariantMap TextBlocks::setHeading(int from, int to, int level)
     QTextCursor transaction(doc);
     transaction.beginEditBlock();
     for (const QTextBlock &block : blocks) {
-        const bool wasHeading = isHeading(block);
+        const bool wasHeading = TextEdits::isHeading(block);
         // A heading is a paragraph of its own: an item leaves its list, and
         // the level's block format replaces a quote's margins.
         if (block.textList()) {

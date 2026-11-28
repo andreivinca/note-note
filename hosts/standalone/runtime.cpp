@@ -31,7 +31,7 @@ QVariantMap DesktopRuntime::clipboard(const QString &format) const
         for (const QString &type : types) {
             hasImage = hasImage || mime->hasFormat(type);
         }
-        return {{QStringLiteral("image"), hasImage}};
+        return {{QStringLiteral("image"), hasImage}, {QStringLiteral("text"), mime->hasText()}};
     }
     if (format == QStringLiteral("text") || format == QStringLiteral("html")) {
         const QString text = format == QStringLiteral("html") ? mime->html() : mime->text();

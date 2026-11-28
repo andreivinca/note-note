@@ -20,17 +20,30 @@ ALWAYS = set("\\`")
 # `*` and `~` only mean something next to a non-space character; a lone one
 # between spaces is literal in every dialect we care about.
 ADJACENT = set("*~")
-# What can start a heading, a quote, a bullet, a rule, a table row — and a
-# line made of nothing but dashes or equals signs, however few: under a line
-# of text it is a setext underline, which turns that line into a heading and
-# is itself consumed. An e-mail signature's `--` is exactly that.
-LINE_START = re.compile(r"^(\s*)([#>]|[-+*](?=\s)|[-=](?=[-=\s]*$)|\|)")
-LINE_NUMBER = re.compile(r"^(\s*\d+)([.)])")
+# What can start a heading (one to six `#` before a space or the line's
+# end), a quote, a bullet (a marker before a space, or alone: an empty
+# item), a rule, a table row — and a line made of nothing but dashes or
+# nothing but equals signs, however few: under a line of text it is a setext
+# underline, which turns that line into a heading and is itself consumed. An
+# e-mail signature's `--` is exactly that. `#tag` and `==-==` start nothing.
+# Only spaces and tabs indent a block: a line opening with the dialect's
+# U+00A0 indent is text, whatever follows it.
+LINE_START = re.compile(r"^([ \t]*)(#{1,6}(?=[ \t]|$)|>|[-+*](?=[ \t]|$)|(?:=+|-+)[ \t]*$|\|)")
+# An ordered item: up to nine digits and `.` or `)`, before a space or the
+# line's end. `3.5 hours` and `2026.11.28` are text.
+LINE_NUMBER = re.compile(r"^([ \t]*\d{1,9})([.)])(?=[ \t]|$)")
 # A table's delimiter row without a leading pipe (`---|---`): with a line of
 # text above it, the two become a table and the row disappears.
 TABLE_DELIMITER = re.compile(r"^(\s*:?)(-)(?=-*:?\s*(?:\|\s*:?-+:?\s*)+\|?\s*$)")
 # A link reference definition (`[name]: url`) is consumed whole by the parser.
 LINK_DEFINITION = re.compile(r"^(\s*)(\[)(?=[^\]\n]*\]:)")
+# A checkbox at the start of a list item's text, as the parser finds one
+# (mistune/plugins/task_lists.py): it makes the item a task.
+TASK_MARKER = re.compile(r"^(\[)(?=[ xX]\](?:\s|$))")
+# A heading's closing sequence, as the parser drops it (mistune's
+# _ATX_HEADING_TRIM): a run of `#` ending the line, after white space or as
+# all of it. `## Notes on C #` would lose its `#`.
+HEADING_CLOSE = re.compile(r"(^|\s)(#+\s*)$")
 STRICT = re.compile(r"([\\*_`~=\[\]<>|])")
 UNESCAPED_PIPE = re.compile(r"(?<!\\)((?:\\\\)*)\|")
 LINK_DESTINATION_MARKERS = re.compile(r"([\\()]|^<)")
@@ -64,7 +77,10 @@ def escape_inline(text, strict=False, before=" ", after=" "):
                   or (char == "=" and (previous == "=" or following == "="))
                   # A tag, a closing tag, a comment or a processing instruction.
                   or (char == "<" and (following.isalpha() or following in "/!?"))
-                  or (char in "[]" and link_ahead))
+                  or (char in "[]" and link_ahead)
+                  # A `!` right before a link written after this text would
+                  # make the link an image.
+                  or (char == "!" and index == len(text) - 1 and after == "["))
         out.append("\\" + char if escape else char)
     return "".join(out)
 
@@ -84,8 +100,10 @@ def _emphasises(before, after):
 def escape_line_start(line):
     """A line start that would become a heading, list, quote, rule or table.
 
-    `**bold**` is not a bullet: only `- `, `+ ` and `* ` followed by a space
-    are, which is what keeps emphasis at the start of a line intact.
+    Escaped is exactly what the parser would read as one, so the escape is
+    never visible text the author did not write: `**bold**` is not a bullet
+    (only a marker before a space or alone on its line is), `#tag` is not a
+    heading and `3.5 hours` is not a list.
     """
     line = line or ""
     leading = LEADING_WHITESPACE.match(line)
@@ -99,6 +117,21 @@ def escape_line_start(line):
     line = TABLE_DELIMITER.sub(r"\1\\\2", line)
     line = LINK_DEFINITION.sub(r"\1\\\2", line)
     return LINE_NUMBER.sub(r"\1\\\2", line)
+
+
+def escape_item_start(line, task=False):
+    """The first line of a list item's text, written after its marker. Its
+    start is a line start like any other (`- # of guests` would open a
+    heading, `- - cons` a list), and a checkbox there makes an item that has
+    none of its own a task (`- [ ] x`)."""
+    line = escape_line_start(line)
+    return line if task else TASK_MARKER.sub(r"\\\1", line)
+
+
+def escape_heading_end(text):
+    """A heading's text, a `#` run at its end kept as text rather than read
+    as the heading's closing sequence."""
+    return HEADING_CLOSE.sub(r"\1\\\2", text)
 
 
 def escape_text(text):

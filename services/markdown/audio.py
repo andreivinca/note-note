@@ -19,7 +19,9 @@ DISPLAY_WIDTH = 360
 DISPLAY_HEIGHT = 56
 DISPLAY_MARKER = "notenote-audio="
 PLACEHOLDER = Path(__file__).with_name("audio-placeholder.svg").as_uri()
-AUDIO_ELEMENT = r"""<audio\b(?:[^>"']|"[^"]*"|'[^']*')*>\s*</audio\s*>"""
+# An unquoted `<` ends the attempt: no attribute holds one, and without that
+# stop every unclosed `<audio` in a note would be searched to its end.
+AUDIO_ELEMENT = r"""<audio\b(?:[^<>"']|"[^"]*"|'[^']*')*>\s*</audio\s*>"""
 
 
 def valid_identifier(value):

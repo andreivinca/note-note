@@ -1,4 +1,5 @@
 #include "textblocks.h"
+#include "textedits.h"
 
 #include <QImage>
 #include <QPixmap>
@@ -460,6 +461,9 @@ QVariantList TextBlocks::blocks() const
         // note leaves the caret no position after it (escapeForward).
         entry.insert(QStringLiteral("rule"),
                      NoteNoteDialect::isRule(format));
+        // A heading holds one line: Shift+Enter in one starts the next line
+        // (NoteEditor, the key handler).
+        entry.insert(QStringLiteral("heading"), TextEdits::isHeading(block));
         // Backspace can detach a block from its list without clearing its
         // marker property. Qt no longer paints a checkbox on that paragraph;
         // decorations must follow list membership as well as the stored flag.
@@ -558,6 +562,48 @@ int TextBlocks::insertPlainText(int from, int to, const QString &text)
     cursor.setPosition(to, QTextCursor::KeepAnchor);
     cursor.insertText(text);
     return cursor.position();
+}
+
+int TextBlocks::insertImageBlock(int from, int to, const QString &source)
+{
+    QTextDocument *doc = m_document ? m_document->textDocument() : nullptr;
+    if (!doc || from < 0 || from > to || to >= doc->characterCount()) {
+        return -1;
+    }
+    QTextCursor cursor(doc);
+    cursor.setPosition(from);
+    cursor.setPosition(to, QTextCursor::KeepAnchor);
+    cursor.beginEditBlock();
+    cursor.removeSelectedText();
+    const QTextBlockFormat textFormat = cursor.blockFormat();
+    const QTextCharFormat textChars = cursor.block().charFormat();
+    if (TextEdits::isEmptyBlock(cursor.block())) {
+        cursor.movePosition(QTextCursor::StartOfBlock);
+        cursor.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
+        cursor.removeSelectedText();
+    } else {
+        if (!cursor.atBlockStart()) {
+            cursor.insertBlock(textFormat, textChars);
+        }
+        if (!cursor.atBlockEnd()) {
+            cursor.insertBlock(textFormat, textChars);
+            cursor.movePosition(QTextCursor::PreviousBlock);
+        }
+    }
+    QTextBlockFormat pictureFormat;
+    if (cursor.block().textList() || NoteNoteDialect::isQuote(textFormat)) {
+        pictureFormat = textFormat;
+        pictureFormat.setHeadingLevel(0);
+    }
+    pictureFormat.setLineHeight(NoteNoteDialect::IMAGE_LINE_GAP_PX, QTextBlockFormat::LineDistanceHeight);
+    cursor.setBlockFormat(pictureFormat);
+    cursor.setBlockCharFormat(QTextCharFormat());
+    QTextImageFormat picture;
+    picture.setName(source);
+    const int position = cursor.position();
+    cursor.insertImage(picture);
+    cursor.endEditBlock();
+    return position;
 }
 
 void TextBlocks::normalizeLinks()

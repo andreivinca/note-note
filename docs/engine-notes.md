@@ -135,9 +135,29 @@ since switching Qt's rich document to plain text can retain old anchor formats.
 | `<h1>` | a paragraph with `font-size:xx-large; font-weight:700` (the tag survives only below the first block) | heading level, from the size: `xx-large`, `x-large`, `large`, `medium` and `small` are the five size keywords Qt keeps (measured on 6.11: `x-small` and smaller, `smaller`, `larger` and `em` sizes come back as no size at all), so level 6 is `small` in small capitals (`font-variant:small-caps`, which Qt also keeps) — a note's `####` used to come back as `###` |
 | `<blockquote>` | a paragraph with `margin-left:40px; margin-right:40px` (the writer adds a muted-colour span for the eye, and the editor draws the quote bar itself, outside the document — Qt has no block borders) | quote (both margins) |
 | `<pre>` | a paragraph whose runs are `font-family:'monospace'`, on a block-level `background-color` (a near-invisible marker — the visible slab is drawn by the editor, over the document), without a quote's margins; its left margin is padding, not indent | fenced code (neighbouring ones merge; all-monospace *without* the block background is inline code, and *with* quote margins it is a quote of inline code; a code line's margins are never read back) |
-| indentation | `margin-left: 36px` per level, right margin 0 | indent level |
+| indentation | `margin-left: 36px` per level, right margin 0, where the Indent tool sets it; the writer itself writes four U+00A0 per level at the start of the text instead (`dialect.INDENT_TEXT`), and they come back as text | indent level, written as that U+00A0 run on each line |
 | a checkbox | `<li class="unchecked">` / `class="checked"` | `- [ ]` / `- [x]` |
 | a highlight | `background-color:` on the span — **kept**, unlike in Markdown | `==text==` |
+
+A `<pre>` pasted from a web page is not this code block: Qt keeps it as a
+`<pre>` per line, with no block background. The reader takes each as a code
+line too, so pasted code keeps its indentation and its empty lines.
+
+**White space survives only where the HTML says so.** Qt's HTML reader
+collapses a run of spaces into one and turns a tab, an ideographic space
+(U+3000) or a narrow no-break space (U+202F) into a plain space, unless the
+block says `white-space:pre-wrap`. Its own export does not need to: its
+header holds `p, li { white-space: pre-wrap; }` for the whole document. The
+writer states it on every block that holds text, so a note's spaces are
+the ones it opened with.
+
+**Some characters are Qt's own.** U+FFFC stands for an embedded object, and
+U+FDD0 and U+FDD1 for a table cell's edges (see "Plain-text positions"). Text
+holding one is shown, but Qt's HTML writer drops the run around U+FFFC and
+splits the block at the other two. The writer names them as something the
+editor cannot keep, so a local note holding one opens read-only
+(`dialect.RESERVED_CHARACTERS`). U+FFFC is what Word, PDF viewers and chat
+apps leave in copied text where an object was.
 
 **A checkbox's marker is Qt's, its look is ours.** Qt Quick draws a task
 item's marker as a raw ☐/☒ text glyph, hardcoded in the renderer
@@ -310,7 +330,7 @@ empty quotes when formatting a selection.
 comes back as three spans that each repeat `font-weight:700`; wrapping each
 span in its own markers multiplies them on every save. Read the text into a
 flat list of runs and place the markers around the longest stretch that shares
-one (`reader._emit`).
+one (`_Reader.pieces`).
 
 **Bold inside a heading needs a heavier weight.** A heading is drawn at
 `font-weight:700`, so an author's `**bold**` inside one is indistinguishable
@@ -400,6 +420,14 @@ paste there is the plain paste, put in through `QTextCursor::insertText`
 (cpp/textblocks.h, `insertPlainText`): each newline starts a block in the
 caret's own block format and the text takes the caret's character format,
 which is exactly what typing does (`NoteEditor.pastePlain`, decisions.md).
+The same holds in prose: text put in as a fragment, even one span with no
+style, is in none of the caret's formats, so in a heading it is regular
+text, which the reader reads as prose — the heading saved as a bold
+paragraph. So the plain paste and the label of a new link go in the way
+typing puts them there (`TextEdit.cursorSelection.text`, which is
+`QTextCursor::insertText`); the link tool then puts that run back inside
+the anchor as its own fragment (`EditorApi.insertLink`). A plugin's literal
+text goes in with `insertText` for the same reason.
 
 **`insert()` parses HTML** in this mode, and `remove()` + `insert()` are
 ordinary edits, so ctrl+z still walks back through toolbar actions. Assigning
@@ -472,13 +500,22 @@ parse; write `"\u2029"`.
 ## Markdown
 
 The single parser is `services/markdown/parse.py` (vendored mistune 3.3.4,
-BSD-3) with two extras: `task_lists`, `strikethrough`, `table` (also inside
-quotes and list items, as GitHub reads them), `mark`
-(`==highlight==`) and a **custom underline rule** for Qt's `_x_`. Bare
+BSD-3) with mistune's `task_lists`, `strikethrough`, `table` (also inside
+quotes and list items, as GitHub reads them) and `mark` (`==highlight==`)
+plugins, and rules of our own: a **custom underline rule** for `_x_`; bare
 `<u>`, `<strong>`, `<em>`, `<s>` and `<mark>` pairs (and `<b>`, `<i>`,
-`<del>`) are read as the same tokens as their delimiters: the editor writes
-them where no delimiter can open and close (decisions.md, "A style no
-delimiter can mark is written as its HTML tag").
+`<del>`), read as the same tokens as their delimiters, because the reader
+writes them where no delimiter can open and close (decisions.md, "A style
+no delimiter can mark is written as its HTML tag"); a coloured `<span>`
+(`textcolor`); a recording's `<audio>` (`audio`); and line breaks that take
+only the spaces and tabs starting the next line, as CommonMark says —
+mistune's take any white space, and with it the U+00A0 run that indents a
+line after a break.
+
+The rules that find a tag's closing tag (a bare format tag, a coloured
+span) pair them in one pass over the text (`tagpairs.py`), stepping over
+code spans and escapes. Searching onwards from every opening tag read a note
+of many unclosed ones in quadratic time.
 
 Providers own only the **renderers** (AST → OneNote HTML, AST → Notion
 blocks) and the **writers** (backend → Markdown); the editor's own pair lives
@@ -495,16 +532,33 @@ and bold.
 grow a backslash on every save — that was Qt's own habit, and copying it just
 moves the complaint. `_` does not emphasise inside a word (`user_name_field`
 is not emphasis), `*` and `~` matter only next to a non-space character, and
-`- ` at a line start is a bullet while `**bold**` is not. `services/markdown/mdtext.py`
-holds the rules, and `reader` checks its own output by re-parsing it: if a
-single character would have changed meaning, the note is rendered again with
-strict escaping. That fallback is blunt — it escapes every marker in the
-whole note — and it cannot mend a line start, so the lenient rules must know
-every construct the parser enables: `==` (a highlight), a line of nothing but
-dashes or equals signs (a setext underline, which an e-mail signature's `--`
-is; it used to make the note unsavable), a table's `---|---` row, a
-`[name]: url` reference definition, and `<!--`. A construct enabled in
-`parse.py` gets its rule there first.
+`- ` at a line start is a bullet while `**bold**` is not; `#` opens a
+heading only as one to six before a space (`#tag` is text), a number opens
+a list only before a space (`3.5 hours` is text), and a line indented with
+U+00A0 opens nothing. `services/markdown/mdtext.py` holds the rules, and
+`reader` checks its own output by re-parsing it: if the note's text would
+read back different (white space aside), the note is rendered again with
+strict escaping. The check compares text, not structure, so it cannot see
+a block that keeps its words but changes kind — a line start the rules
+miss is a silent change, not a refused save. The fallback is blunt — it
+escapes every marker in the whole note — and it cannot mend a line start,
+so the lenient rules must know every construct the parser enables: `==` (a
+highlight), a line of nothing but dashes or nothing but equals signs (a
+setext underline, which an e-mail signature's `--` is), a table's `---|---`
+row, a `[name]: url` reference definition, a closing `#` run at a heading's
+end, a checkbox at an item's start, and `<!--`. The first line of a list
+item is a line start like any other. A construct enabled in `parse.py` gets
+its rule there first.
+
+**What Markdown cannot interrupt.** A list can break into the paragraph
+above it only with an item that has text and, numbered, starts at 1. A
+sublist below an item's text that is empty at its first item, or counts
+from 2, is set off by a blank line, or it reads as the item's text — an
+empty `  - ` under `- Shopping` is a setext underline that turns the item
+into a heading. A line in a block holding only its line break is written
+as a backslash break: two spaces alone make a blank line, which ends the
+block. A break at the very end of a block has no Markdown form and is not
+kept.
 
 ---
 
@@ -602,6 +656,10 @@ class is set: extended property `String 0x001A` = `IPM.StickyNote`.
   throttled for tens of minutes, not seconds. So a missing header is read as a
   real cooldown (`ratelimit.DEFAULT_COOLDOWN`, 60 s) rather than a short
   backoff: three quick retries only spend budget to be told the same thing.
+  A header that asks for longer than the widest window, an hour, is read as
+  an hour (`ratelimit.MAX_COOLDOWN`), and one that is not a finite number as
+  missing: a cooldown is recorded on disk, and an unbounded one would stop
+  the provider for good.
   The cooldown is recorded on disk, so the next process fails fast without
   touching the network, and it **survives signing out and back in** — Microsoft
   throttles the app *and* the user, and a new token does not lift it.
@@ -657,6 +715,14 @@ documentation disagrees with the service in three places.
   preserves the draft and reports an error; there is no page rebuild fallback.
   An element is unchanged only with the same text in the same list role: an
   item and the same item one level deeper read alike, but are not the same.
+- **A note tag the editor cannot say back opens the page read-only.** The
+  editor shows a to-do as a checkbox and the other built-in tags as an emoji
+  prefix (`onenote_md.TAG_PREFIX`); a save writes exactly those back. Any other
+  `data-tag` — several tags on one element (`to-do:completed,important`), a
+  priority to-do, a tag outside that list, or a tag on a heading, a cell or a
+  link — would be written as another tag or dropped by the first edit of its
+  text, and the simulation check cannot see it, since both sides read alike.
+  So the reader marks such a page read-only (`KEPT_TAGS`).
   Content only added — above the page's elements, below them or between —
   keeps every one of them, even when it repeats a line the page holds
   (`spans`); a removal of one of several equal lines still asks for review.

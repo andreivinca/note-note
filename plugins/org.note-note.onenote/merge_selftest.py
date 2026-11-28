@@ -20,6 +20,8 @@ for variable, subdir in (("XDG_STATE_HOME", "state"), ("XDG_CACHE_HOME", "cache"
                          ("XDG_CONFIG_HOME", "config"), ("NOTE_NOTE_RATE_DIR", "rate")):
     os.environ[variable] = str(Path(WORK.name) / subdir)
 os.environ["NOTE_NOTE_MS_TOKEN"] = str(Path(WORK.name) / "token.json")
+# Where the host stages a paste: the one folder of the user's a save uploads from.
+os.environ["NOTE_NOTE_PASTE_DIR"] = str(Path(WORK.name) / "paste")
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "services" / "clipboard"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import clipboard  # noqa: E402
@@ -359,6 +361,20 @@ class LinkConversionTests(unittest.TestCase):
                     self.assertEqual(links[0]["attrs"]["url"], destination)
                     self.assertEqual(text_of(links[0]["children"]), label or href)
 
+    def test_an_exclamation_mark_before_a_link_stays_text_and_the_link_a_link(self):
+        # Markdown reads `!` straight before a link as an image; a save would
+        # then upload whatever file the link names.
+        href = "file:///home/user/Pictures/passport.png"
+        for paragraph in ('<p>!<a href="%s">x</a></p>', '<p>!<span><a href="%s">x</a></span></p>',
+                          '<p><span>Look!</span><a href="%s">x</a></p>', '<p>Wow\\!<a href="%s">x</a></p>'):
+            with self.subTest(paragraph=paragraph):
+                loaded = onenote.onenote_md.html_to_markdown("<body>" + paragraph % href + "</body>")
+                children = parse(loaded["body"])[0]["children"]
+                self.assertEqual([child["type"] for child in children if child["type"] in ("image", "link")],
+                                 ["link"], loaded["body"])
+                self.assertTrue(text_of(child for child in children if child["type"] == "text").endswith("!"),
+                                loaded["body"])
+
 
 class ScriptConversionTests(unittest.TestCase):
     FORMS = ("H<sub>2</sub>O", "x<sup>2</sup>", 'x<span style="vertical-align:super">2</span>',
@@ -385,6 +401,62 @@ class ScriptConversionTests(unittest.TestCase):
                 self.assertEqual(loaded["reason"], "")
 
 
+class FlattenedContentTests(unittest.TestCase):
+    def test_what_markdown_cannot_say_in_place_opens_the_page_read_only(self):
+        # Written back, each would come back as other blocks or lose its text.
+        for markup in ("<h1>a<br/>b</h1>", "<ul><li>a<table><tr><td>x</td><td>y</td></tr></table></li></ul>"):
+            with self.subTest(markup=markup):
+                loaded = onenote.onenote_md.html_to_markdown("<body>" + markup + "</body>")
+                self.assertFalse(loaded["editable"], loaded["body"])
+
+    def test_text_between_blocks_stays_text(self):
+        loaded = onenote.onenote_md.html_to_markdown("<body><div># not a heading *x*</div></body>")
+        self.assertTrue(loaded["editable"])
+        [paragraph] = parse(loaded["body"])
+        self.assertEqual(paragraph["type"], "paragraph", loaded["body"])
+        self.assertEqual(text_of(paragraph["children"]), "# not a heading *x*")
+
+
+class NoteTagTests(unittest.TestCase):
+    # A tag the editor shows as a checkbox or a prefix, and writes back as that very tag.
+    KEPT = ('<p data-tag="to-do">Task</p>', '<p data-tag="to-do:completed">Task</p>',
+            '<p data-tag="important">Task</p>', '<ul><li><span data-tag="to-do:completed">Task</span></li></ul>',
+            '<ul><li data-tag="question">Task</li></ul>')
+    # A tag it would write back as another, or drop, when the text is edited.
+    LOST = ('<p data-tag="to-do:completed,important">Task</p>', '<p data-tag="important,to-do">Task</p>',
+            '<p data-tag="to-do-priority-1">Task</p>', '<p data-tag="to-do-priority-2:completed">Task</p>',
+            '<p data-tag="movie-to-see">Task</p>', '<ul><li><span data-tag="movie-to-see">Task</span></li></ul>',
+            '<ul><li><span data-tag="to-do,important">Task</span></li></ul>', '<h2 data-tag="important">Task</h2>',
+            '<p><span data-tag="idea,important">Task</span></p>',
+            '<table><tr><td data-tag="important">Task</td><td>Other</td></tr></table>')
+
+    def test_a_tag_the_editor_cannot_write_back_opens_the_page_read_only(self):
+        for markup in self.KEPT:
+            with self.subTest(markup=markup):
+                loaded = onenote.onenote_md.html_to_markdown("<body>" + markup + "</body>")
+                self.assertTrue(loaded["editable"], loaded["body"])
+                written = onenote.onenote_md.markdown_to_onenote_html(loaded["body"])
+                self.assertEqual(onenote.onenote_md.html_to_markdown(written)["body"], loaded["body"])
+        for markup in self.LOST:
+            with self.subTest(markup=markup):
+                loaded = onenote.onenote_md.html_to_markdown("<body>" + markup + "</body>")
+                self.assertFalse(loaded["editable"], loaded["body"])
+                self.assertEqual(loaded["reason"], onenote.onenote_md.TAG_REASON)
+                self.assertIn("Task", loaded["body"])
+
+    def test_a_completed_to_do_that_carries_another_tag_shows_ticked(self):
+        loaded = onenote.onenote_md.html_to_markdown('<body><p data-tag="to-do:completed,important">Pay rent</p></body>')
+        self.assertEqual(loaded["body"], "- [x] Pay rent")
+
+    def test_a_line_starting_with_a_priority_colour_stays_that_text(self):
+        for line in ("🔴 Call the bank", "🟡 Water the plants"):
+            with self.subTest(line=line):
+                written = onenote.onenote_md.markdown_to_onenote_html(line)
+                self.assertNotIn("data-tag", written)
+                self.assertEqual(onenote.onenote_md.html_to_markdown(written)["body"], line)
+                self.assertEqual(onenote.normalize_note(note(line))["body"], line)
+
+
 class PastedImageTests(unittest.TestCase):
     def test_a_scaled_paste_uploads_as_the_png_it_became(self):
         work = Path(tempfile.mkdtemp(dir=WORK.name))
@@ -396,8 +468,8 @@ class PastedImageTests(unittest.TestCase):
         path = str(work) + os.pathsep + os.environ.get("PATH", "")
         for mime, signature in (("image/bmp", b"BM"), ("image/tiff", b"II*\0"), ("image/jpeg", b"\xff\xd8\xff")):
             with self.subTest(mime=mime), patch.dict(os.environ, {"PATH": path}):
-                staged = clipboard.stage_image(str(work / "paste"), mime, signature + bytes(clipboard.MAX_STORED))
-                uploads = onenote.Uploads(upload_known=True)
+                staged = clipboard.stage_image(onenote.PASTE_DIR, mime, signature + bytes(clipboard.MAX_STORED))
+                uploads = onenote.Uploads()
                 uploads.ref(Path(staged["path"]).as_uri(), "")
                 self.assertEqual(uploads.error, "")
                 [(name, part_mime, data)] = uploads.parts
@@ -408,11 +480,44 @@ class PastedImageTests(unittest.TestCase):
                 self.assertIn(header.encode() + data, body)
 
 
+    def test_only_a_file_this_app_staged_or_cached_is_uploaded(self):
+        # A note names its pictures by file:// URL, and its text can come
+        # from a page someone else wrote.
+        home = Path(tempfile.mkdtemp(dir=WORK.name))
+        private = home / "passport.png"
+        private.write_bytes(b"\x89PNG the user's own file")
+        os.makedirs(onenote.PASTE_DIR, exist_ok=True)
+        linked = Path(onenote.PASTE_DIR) / "paste-link.png"
+        linked.symlink_to(private)
+        self.addCleanup(linked.unlink)
+        for url in (private.as_uri(), linked.as_uri()):
+            with self.subTest(url=url):
+                uploads = onenote.Uploads()
+                self.assertEqual(uploads.ref(url, ""), ("", 0))
+                self.assertEqual(uploads.parts, [])
+                self.assertTrue(uploads.error)
+        pasted = Path(onenote.PASTE_DIR) / "paste-own.png"
+        pasted.write_bytes(b"\x89PNG pasted")
+        self.addCleanup(pasted.unlink)
+        uploads = onenote.Uploads()
+        uploads.ref(pasted.as_uri(), "")
+        self.assertEqual([data for _, _, data in uploads.parts], [b"\x89PNG pasted"])
+
+
 class GraphCommandTests(unittest.TestCase):
     def test_a_failure_names_graphs_error_code(self):
         unexplained = {"error": {"code": "19999", "message": "Something failed"}}
         self.assertEqual(onenote.graph_err(unexplained, 500), "Something failed (error 19999)")
         self.assertEqual(onenote.graph_err({"error": {"message": "Access denied"}}, 403), "Access denied")
+
+    def test_a_body_that_is_not_json_is_told_in_a_bounded_line(self):
+        # http() hands such a body over as {"error": <its text>}: a gateway's
+        # page of HTML, say, which a person then reads as the error.
+        gateway = "<html><head><title>502 Bad Gateway</title></head>\n<body>" + "x" * 5000 + "</body></html>"
+        told = onenote.graph_err({"error": gateway}, 502)
+        self.assertLessEqual(len(told), 200)
+        self.assertTrue(told.startswith("<html><head><title>502 Bad Gateway"), told)
+        self.assertEqual(onenote.graph_err({}, 502), "Graph error 502")
 
     def test_insertions_beside_a_replaced_element_travel_inside_its_replacement(self):
         def insert(target, position, text):
@@ -430,8 +535,37 @@ class GraphCommandTests(unittest.TestCase):
         self.assertEqual(onenote.onenote_patch.serialize(sent), onenote.onenote_patch.serialize(planned))
 
 
+class RefusalTests(unittest.TestCase):
+    def answer(self, command):
+        output = io.StringIO()
+        with patch.object(onenote, "main", side_effect=command), contextlib.redirect_stdout(output):
+            with self.assertRaises(SystemExit):
+                onenote.run(["onenote.py", "update", "page", "-"])
+        return json.loads(output.getvalue())
+
+    def test_a_save_the_merge_store_refuses_is_told_in_its_own_words(self):
+        def stale_view(argv):
+            with MergeStore(WORK.name + "/refusals", "onenote", "account", "page") as journal:
+                journal.stage("a view the journal does not hold", note("ours"))
+
+        def too_large(argv):
+            with MergeStore(WORK.name + "/refusals", "onenote", "account", "large") as journal:
+                journal.open(note("x" * (3 * 1024 * 1024)))
+
+        self.assertEqual(self.answer(stale_view),
+                         {"error": "the original note version is unavailable; reopen the note before saving"})
+        self.assertEqual(self.answer(too_large), {"error": "note is too large to merge safely"})
+
+
 class SaveFixture(unittest.TestCase):
     """A page behind a scripted Graph, saved and read through the provider's commands."""
+
+    def pasted(self, name):
+        """Where the host would stage a paste called `name`: a file of its own."""
+        os.makedirs(onenote.PASTE_DIR, exist_ok=True)
+        path = Path(onenote.PASTE_DIR) / ("%s-%s" % (uuid.uuid4().hex, name))
+        self.addCleanup(lambda: path.unlink(missing_ok=True))
+        return path
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(dir=WORK.name)
@@ -1355,7 +1489,7 @@ class SaveTests(SaveFixture):
             yield
 
     def response(self, request):
-        status, content = self.graph(request.get_method(), request.full_url.removeprefix(onenote.GRAPH), request.data)
+        status, content = self.graph(request.get_method(), request.full_url.removeprefix(onenote.msgraph.GRAPH), request.data)
         response = io.BytesIO(content.encode())
         response.status = status
         return response
@@ -1709,6 +1843,53 @@ class SaveTests(SaveFixture):
         self.assertEqual([node.get("id") for node in current.iter("p")], ["p:first", "p:second"])
         self.assertEqual(onenote.normalize_note(self.load()), onenote.normalize_note(note("Before\n\nAfter")))
 
+    def test_an_element_that_holds_no_text_stays_a_line_of_its_own(self):
+        # OneNote shows each as an empty line; read as nothing, the
+        # paragraphs around it ran together and an edit wrote them as one.
+        for middle in ('<p id="p:empty">&#160;</p>', '<p id="p:empty"><span style="font-size:11pt"> </span></p>',
+                       '<p id="p:empty"></p>', '<h2 id="h2:empty"></h2>'):
+            with self.subTest(middle=middle):
+                with self.store() as journal:
+                    journal.discard()
+                self.calls.clear()
+                self.remote = ('<html><head><title>Title</title></head><body><div id="div:root">'
+                               '<p id="p:first">First</p>' + middle + '<p id="p:second">Second</p>'
+                               '</div></body></html>')
+                loaded = self.load()
+                self.assertEqual(loaded["body"], "First\n\n\u00a0\n\nSecond")
+                result = self.save(note(loaded["body"].replace("Second", "Second, edited")), loaded["view"])
+                self.assertTrue(result.get("ok"), result)
+                operations = [op for method, _, data in self.calls if method == "PATCH" for op in json.loads(data)]
+                self.assertEqual([(op["action"], op["target"]) for op in operations], [("replace", "p:second")])
+
+    def list_page(self, item):
+        with self.store() as journal:
+            journal.discard()
+        self.calls.clear()
+        self.remote = ('<html><head><title>Title</title></head><body><div id="div:root">'
+                       '<ul id="ul:list"><li id="li:item">' + item + '</li><li id="li:other">Other</li></ul>'
+                       '</div></body></html>')
+        return self.load()
+
+    def test_a_line_break_in_a_list_item_is_kept_through_an_edit(self):
+        loaded = self.list_page("line one<br/>line two")
+        self.assertEqual(loaded["body"], "- line one  \n  line two\n- Other")
+        result = self.save(note(loaded["body"].replace("two", "two!")), loaded["view"])
+        self.assertTrue(result.get("ok"), result)
+        self.assertEqual(self.load()["body"], "- line one  \n  line two!\n- Other")
+        self.assertEqual(len(list(ET.fromstring(self.remote).iter("br"))), 1)
+
+    def test_paragraphs_in_a_list_item_are_lines_and_are_never_run_together(self):
+        loaded = self.list_page("<p>line one</p><p>line two</p>")
+        self.assertEqual(loaded["body"], "- line one  \n  line two\n- Other")
+        result = self.save(note(loaded["body"].replace("two", "two!")), loaded["view"])
+        if not result.get("ok"):
+            # Graph cannot rewrite the item without replacing its paragraphs:
+            # the draft is kept, the page left as it was.
+            self.assertIn("your draft was kept", result["error"])
+            self.assertFalse(any(call[0] == "PATCH" for call in self.calls))
+        self.assertNotIn("onetwo", self.load()["body"])
+
     def test_typing_on_a_blank_line_replaces_it_in_place(self):
         self.revision_service()
         self.blank_line_page()
@@ -1911,16 +2092,38 @@ class SaveTests(SaveFixture):
         operations = [json.loads(call[2]) for call in self.calls if call[0] == "PATCH"]
         self.assertTrue(all(operation["target"] != "title" for batch in operations for operation in batch))
 
-    def test_failed_title_retains_draft_and_correct_next_merge_base(self):
+    def test_a_refused_title_is_a_warning_and_the_page_keeps_its_own(self):
+        # Some older pages refuse every title write (docs/engine-notes.md).
         loaded = self.load()
         self.refuse_title = True
         result = self.save(note("first", "New title"), loaded["view"])
-        self.assertIn("title", result["error"])
-        self.assertEqual(self.load()["body"], "first")
+        self.assertTrue(result.get("ok"), result)
+        self.assertIn("title not saved", result["warning"])
+        self.assertEqual((result["title"], result["body"]), ("Title", "first"))
+        self.assertTrue(result["merged"])
+        # Nothing is left staged: the page opens as OneNote has it, and an
+        # edit made there shows.
+        self.remote = self.remote.replace(">first<", ">first, from the phone<")
+        reopened = self.load()
+        self.assertFalse(reopened.get("recovered"), reopened)
+        self.assertEqual((reopened["title"], reopened["body"]), ("Title", "first, from the phone"))
+        # The title asked for again goes through once OneNote takes it.
         self.refuse_title = False
-        result = self.save(note("second", "New title"), loaded["view"])
-        self.assertEqual(result["body"], "second")
-        self.assertEqual(result["title"], "New title")
+        result = self.save(note("second", "New title"), reopened["view"])
+        self.assertEqual((result["title"], result["body"]), ("New title", "second"))
+        self.assertNotIn("warning", result)
+
+    def test_a_saved_title_is_the_cached_listings_too(self):
+        # A cached listing, read when the app opens, shows the title saved
+        # here rather than the one the page had.
+        onenote.save_listing({"sections": [], "pages": [{"id": "page", "title": "Title", "sectionId": "s"},
+                                                        {"id": "other", "title": "Other", "sectionId": "s"}]})
+        self.addCleanup(lambda: Path(onenote.ONENOTE_CACHE).unlink(missing_ok=True))
+        loaded = self.load()
+        result = self.save(note("first", "New title"), loaded["view"])
+        self.assertTrue(result.get("ok"), result)
+        pages = {page["id"]: page["title"] for page in onenote.load_listing({})["pages"]}
+        self.assertEqual(pages, {"page": "New title", "other": "Other"})
 
     def queued_save(self, value, view):
         """A save run as the host's request queue runs it: through the entry
@@ -2039,7 +2242,7 @@ class SaveTests(SaveFixture):
                     journal.discard()
                 self.remote = page_html(note("one\n\nmiddle\n\nthree"))
                 loaded = self.load()
-                paste = Path(self.temp.name) / ("paste-%d.png" % status)
+                paste = self.pasted("paste-%d.png" % status)
                 paste.write_bytes(b"pasted image %d" % status)
                 pasted = note("one\n\n![](%s)\n\nmiddle\n\nthree" % paste.as_uri())
                 uploaded = []
@@ -2150,7 +2353,7 @@ class SaveTests(SaveFixture):
 
     def test_upload_aliases_follow_markers_instead_of_document_order(self):
         uploads = onenote.Uploads()
-        files = [Path(self.temp.name) / (name + ".png") for name in ("first", "second")]
+        files = [self.pasted(name + ".png") for name in ("first", "second")]
         references = []
         for index, path in enumerate(files):
             path.write_bytes(b"synthetic image " + bytes([index]))
@@ -2167,7 +2370,7 @@ class SaveTests(SaveFixture):
         self.assertEqual(onenote.known_image(files[1].as_uri())["src"], source + "second/$value")
 
     def test_only_a_changed_existing_image_is_materialized(self):
-        path = Path(self.temp.name) / "photo.png"
+        path = self.pasted("photo.png")
         path.write_bytes(b"synthetic image")
         source = "https://graph.microsoft.com/v1.0/me/onenote/resources/photo/$value"
         onenote.save_private(onenote.IMAGE_INDEX, {"staged": {str(path): {"src": source, "width": 100}}})

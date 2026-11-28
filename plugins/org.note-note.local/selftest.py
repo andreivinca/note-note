@@ -433,7 +433,7 @@ def operation(root, **payload):
 
 def found(root, query):
     """The note names search.py answers for `query`, sorted."""
-    done = subprocess.run([sys.executable, os.path.join(HERE, "search.py"), root, query, "1000000"],
+    done = subprocess.run([sys.executable, os.path.join(HERE, "search.py"), root, query],
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
     return sorted(os.path.basename(line) for line in done.stdout.decode().split("\n") if line)
 
@@ -481,7 +481,8 @@ def test_line_endings(directory, verbose):
         loaded = operation(root, action="read", file=path)
         failures += check("%s loads its title and its body as written" % name,
                           (loaded.get("title"), loaded.get("body")) == (title, body), repr(loaded))
-        saved = operation(root, action="save", file=path, title=title, body=edited)
+        saved = operation(root, action="save", file=path, title=title, body=edited,
+                          base={"title": loaded.get("title"), "body": loaded.get("body")})
         failures += check("%s saves" % name, saved.get("ok") is True, repr(saved))
         with open(path, "rb") as handle:
             written = handle.read().decode("utf-8")
@@ -519,39 +520,6 @@ def test_image_escape(directory, verbose):
     failures += check("a file:// url is untouched",
                       local_path("file:///tmp/a.png") == "/tmp/a.png")
     print("an image reference stays in the note's folder")
-    print("  %d checks failed" % failures if failures else "  all green")
-    return failures
-
-
-def test_unkept_opens_read_only(directory, verbose):
-    """A note holding what the editor would not write back as it is — raw
-    HTML, a heading inside a quote — opens read-only and says why. Its
-    first save used to write the editor's version over it: the HTML gone,
-    the heading out of its quote. Run as the child process Provider.qml
-    runs, so the answer checked is the one the provider reads."""
-    failures = 0
-    root = os.path.join(directory, "unkept")
-    os.makedirs(root)
-    cases = [
-        ("plain.md", "# Shopping\n\n- [ ] milk\n\n> a quote\n", True, ""),
-        ("html.md", "Before\n\n<div>Keep me</div>\n\nAfter\n", False, "HTML"),
-        ("quoted.md", "> # Heading\n> text\n", False, "a quoted heading"),
-    ]
-    for name, body, editable, named in cases:
-        path = os.path.join(root, name)
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write("---\ntitle: %s\n---\n%s" % (name, body))
-        request = json.dumps({"action": "read", "root": root, "file": path})
-        done = subprocess.run([sys.executable, os.path.join(HERE, "operations.py")], input=request,
-                              capture_output=True, text=True, timeout=60)
-        answer = json.loads(done.stdout or "{}")
-        failures += check("%s reads back as written" % name, answer.get("body") == body, repr(answer))
-        failures += check("%s opens %s" % (name, "editable" if editable else "read-only"),
-                          answer.get("editable") is editable, repr(answer))
-        failures += check("%s gives %s" % (name, "a reason naming " + named if named else "no reason"),
-                          (named in answer.get("reason", "")) if named else answer.get("reason") == "",
-                          repr(answer.get("reason")))
-    print("a note the editor cannot write back opens read-only")
     print("  %d checks failed" % failures if failures else "  all green")
     return failures
 
@@ -690,6 +658,151 @@ def test_folder_operations(directory, verbose):
     return failures
 
 
+def write(path, text):
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+
+
+def read(path):
+    with open(path, encoding="utf-8") as handle:
+        return handle.read()
+
+
+def test_changed_on_disk(directory, verbose):
+    """A save is merged with what another program wrote to the file since
+    the editor read it (operations.py, saved_note): edits apart are both
+    kept, edits to the same line are a conflict with nothing written, and a
+    save without the editor's baseline writes nothing at all."""
+    failures = 0
+    root = os.path.join(directory, "external")
+    book = os.path.join(root, "Book")
+    os.makedirs(book)
+    path = os.path.join(book, "n.md")
+
+    def note_of(*lines):
+        return "---\ntitle: A\n---\n" + "".join(line + "\n\n" for line in lines)
+
+    write(path, note_of("one", "two", "keep", "these", "apart", "three"))
+    loaded = operation(root, action="read", file=path)
+    base = {"title": loaded["title"], "body": loaded["body"]}
+
+    write(path, note_of("one", "two", "keep", "these", "apart", "three, from elsewhere"))
+    typed = note_of("one, typed here", "two", "keep", "these", "apart", "three")[len("---\ntitle: A\n---\n"):]
+    saved = operation(root, action="save", file=path, title="A", body=typed, base=base)
+    failures += check("a save keeps another program's edit beside its own",
+                      saved.get("ok") is True and saved.get("merged") is True
+                      and read(path) == note_of("one, typed here", "two", "keep", "these", "apart", "three, from elsewhere"),
+                      repr((saved, read(path))))
+    failures += check("the editor's own note is its next baseline",
+                      saved.get("accepted") == {"title": "A", "body": typed}, repr(saved.get("accepted")))
+    base = saved["accepted"]
+
+    write(path, note_of("one, typed here", "two, from elsewhere", "keep", "these", "apart", "three, from elsewhere"))
+    before = read(path)
+    mine = note_of("one, typed here", "two, typed here", "keep", "these", "apart", "three")[len("---\ntitle: A\n---\n"):]
+    clash = operation(root, action="save", file=path, title="A", body=mine, base=base)
+    failures += check("edits to the same line are a conflict, and nothing is written",
+                      bool(clash.get("error")) and isinstance(clash.get("conflict"), dict) and read(path) == before,
+                      repr((clash, read(path))))
+    choices = {part["id"]: "local" for part in clash.get("conflict", {}).get("parts", [])}
+    resolved = operation(root, action="save", file=path, title="A", body=mine, base=base,
+                         resolution={"id": clash.get("conflict", {}).get("id"), "choices": choices})
+    failures += check("the conflict resolved keeps the choice and the other edit",
+                      resolved.get("ok") is True
+                      and read(path) == note_of("one, typed here", "two, typed here", "keep", "these", "apart",
+                                                "three, from elsewhere"),
+                      repr((resolved, read(path))))
+
+    before = read(path)
+    blind = operation(root, action="save", file=path, title="A", body="overwritten")
+    failures += check("a save without the editor's baseline writes nothing",
+                      bool(blind.get("error")) and read(path) == before, repr(blind))
+    print("a file changed on disk since it was read")
+    print("  %d checks failed" % failures if failures else "  all green")
+    return failures
+
+
+def test_staged_copy_outlives_staging(directory, verbose):
+    """A pasted picture a save copied into `.assets/` is named by that copy
+    on every later save (`placed`), so pruning the staged file does not
+    stop the note from saving."""
+    failures = 0
+    root = os.path.join(directory, "pasted")
+    book = os.path.join(root, "Book")
+    staging = os.path.join(directory, "paste")
+    os.makedirs(book)
+    os.makedirs(staging)
+    path = os.path.join(book, "n.md")
+    write(path, "---\ntitle: P\n---\n")
+    staged = os.path.join(staging, "paste-abc.png")
+    with open(staged, "wb") as handle:
+        handle.write(b"\x89PNG picture")
+    url = "file://" + staged
+    body = "text\n\n![](%s)\n" % url
+    base = {"title": "P", "body": ""}
+    os.environ["NOTE_NOTE_PASTE_DIR"] = staging
+    try:
+        first = operation(root, action="save", file=path, title="P", body=body, base=base)
+        failures += check("the first save copies the picture and says where",
+                          first.get("ok") is True and first.get("placed") == {url: ".assets/paste-abc.png"}
+                          and read(path).endswith("![](.assets/paste-abc.png)\n"), repr(first))
+        os.unlink(staged)
+        unplaced = operation(root, action="save", file=path, title="P", body=body + "more\n", base=first.get("accepted"))
+        failures += check("a pruned staged file with no copy named fails the save", bool(unplaced.get("error")),
+                          repr(unplaced))
+        later = operation(root, action="save", file=path, title="P", body=body + "more\n",
+                          base=first.get("accepted"), placed=first.get("placed"))
+        failures += check("a later save names the copy once the staged file is pruned",
+                          later.get("ok") is True and read(path).endswith("![](.assets/paste-abc.png)\nmore\n"),
+                          repr((later, read(path))))
+        for link in ("../outside.png", ".assets/../n.md", ".assets/.hidden.png", ".assets/missing.png"):
+            refused = operation(root, action="save", file=path, title="P", body=body, base=later.get("accepted"),
+                                placed={url: link})
+            failures += check("a copy named %r that is not one of the note's pictures is not used" % link,
+                              bool(refused.get("error")), repr(refused))
+    finally:
+        del os.environ["NOTE_NOTE_PASTE_DIR"]
+    print("a pasted picture after its staged file is pruned")
+    print("  %d checks failed" % failures if failures else "  all green")
+    return failures
+
+
+def test_root_spelling(directory, verbose):
+    """A notes folder reached through a symlink or named with a trailing
+    slash lists, searches and moves its notes at the paths operations.py
+    reads and writes them at: the root resolved."""
+    failures = 0
+    real = os.path.join(directory, "RealNotes")
+    os.makedirs(os.path.join(real, "Work"))
+    write(os.path.join(real, "Work", "n.md"), "---\ntitle: N\n---\nneedle\n")
+    linked = os.path.join(directory, "LinkedNotes")
+    os.symlink(real, linked)
+    for given in (linked, real + "/"):
+        files = [unescaped(line.split("\t")[2]) for line in stream(given, 1000000) if line.startswith("N\t")]
+        failures += check("%s lists its note under the root resolved" % given,
+                          files == [os.path.join(real, "Work", "n.md")], repr(files))
+        loaded = operation(given, action="read", file=files[0] if files else "")
+        failures += check("%s opens the note it lists" % given, loaded.get("ok") is True, repr(loaded))
+        hits = subprocess.run([sys.executable, os.path.join(HERE, "search.py"), given, "needle"],
+                              stdout=subprocess.PIPE, timeout=60).stdout.decode().split()
+        failures += check("%s finds the note at its listed path" % given, hits == files, repr(hits))
+    renamed = operation(linked, action="renameSection", key="Work", name="Done")
+    failures += check("a rename answers the folder's two places under the root resolved",
+                      renamed.get("from") == os.path.join(real, "Work") and renamed.get("to") == os.path.join(real, "Done"),
+                      repr(renamed))
+    ordered = operation(linked, action="order", key="Done", text="n.md\n")
+    failures += check("a folder's order is written by its key", ordered.get("ok") is True
+                      and read(os.path.join(real, "Done", ".order")) == "n.md\n", repr(ordered))
+    loose = operation(linked, action="order", key="", text="\n")
+    books = operation(linked, action="notebookOrder", text="Done\n")
+    failures += check("the root's own order and the notebook order are written in the root",
+                      loose.get("ok") is True and books.get("ok") is True
+                      and read(os.path.join(real, ".notebooks")) == "Done\n", repr((loose, books)))
+    print("the notes folder through a symlink or with a trailing slash")
+    print("  %d checks failed" % failures if failures else "  all green")
+    return failures
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-v", "--verbose", action="store_true")
@@ -707,9 +820,11 @@ def main():
         total += test_listing_end_record(directory, args.verbose)
         total += test_exact_names(directory, args.verbose)
         total += test_line_endings(directory, args.verbose)
-        total += test_unkept_opens_read_only(directory, args.verbose)
         total += test_folder_walk(directory, args.verbose)
         total += test_folder_operations(directory, args.verbose)
+        total += test_changed_on_disk(directory, args.verbose)
+        total += test_staged_copy_outlives_staging(directory, args.verbose)
+        total += test_root_spelling(directory, args.verbose)
 
     if FAILURES:
         print("\n%d failure(s):" % len(FAILURES))

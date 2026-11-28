@@ -28,6 +28,7 @@ into a temporary one before it is imported.
 import argparse
 import contextlib
 import email.message
+import http.client
 import io
 import json
 import os
@@ -749,6 +750,75 @@ def test_bounded_reader_holds_size_and_time(verbose):
     return failures
 
 
+class Socket:
+    """An HTTP response's bytes from memory, then the connection's end."""
+
+    def __init__(self, data):
+        self.data = data
+
+    def makefile(self, mode, *args, **kwargs):
+        return io.BytesIO(self.data)
+
+
+def cut_response(status=200):
+    """A response whose connection closed after 300 of its 1000 bytes."""
+    response = http.client.HTTPResponse(Socket(
+        b"HTTP/1.1 %d OK\r\nContent-Type: image/png\r\nContent-Length: 1000\r\n\r\n" % status
+        + b"\x89PNG" + b"x" * 296))
+    response.begin()
+    return response
+
+
+class Broken(Response):
+    """A body that breaks after its first bytes."""
+
+    def __init__(self, error):
+        Response.__init__(self, 200, b"\x89PNG")
+        self.error = error
+
+    def read1(self, size=-1):
+        if self.body:
+            return Response.read1(self, size)
+        raise self.error
+
+
+def test_a_body_cut_short_is_a_failure(verbose):
+    """A connection that closes before the body's Content-Length is met
+    hands back part of a resource: it must read as a failure, not as the
+    resource, or a cut picture is cached for good and a cut listing reads
+    as an empty one. And a body that breaks mid-read is the transport's
+    failure like any other, answered as one."""
+    import provider_io
+
+    failures = 0
+    try:
+        provider_io.read_bounded(cut_response(), 1 << 20)
+        failures += check("a body cut short is refused", False)
+    except http.client.IncompleteRead:
+        pass
+    resource = "https://graph.microsoft.com/v1.0/me/onenote/resources/0-abc/$value"
+    sign_in()
+    breaks = {"a cut body": cut_response, "a reset connection": lambda: Broken(ConnectionResetError(104, "reset")),
+              "a broken chunk": lambda: Broken(http.client.IncompleteRead(b""))}
+    for name, make in breaks.items():
+        with patch.object(msgraph.OPENER, "open", lambda req, timeout=None: make()):
+            try:
+                got = msgraph.download(resource, 1 << 20, time.monotonic() + 30)
+            except Exception as error:      # noqa: BLE001 — the failure under test
+                got = error
+            failures += check("a download given %s answers None" % name, got is None, "%r" % (got,))
+            try:
+                answer = msgraph.graph_raw("GET", ME + "/onenote/pages/1/content")
+            except msgraph.GraphError:
+                answer = "GraphError"
+            except Exception as error:      # noqa: BLE001 — the failure under test
+                answer = error
+            failures += check("a request given %s raises GraphError" % name, answer == "GraphError", "%r" % (answer,))
+    print("a body cut short or broken mid-read is a failure")
+    print("  %d checks failed" % failures if failures else "  all green")
+    return failures
+
+
 def test_credentials_go_only_to_graph(verbose):
     """Graph hands out absolute URLs (a listing's nextLink), so they are
     remote content: a signed request goes only to https://graph.microsoft.com
@@ -913,6 +983,7 @@ def main():
         total += test_the_entry_point_answers_for_the_library(args.verbose)
         total += test_background_admission_leaves_foreground_available(args.verbose)
         total += test_bounded_reader_holds_size_and_time(args.verbose)
+        total += test_a_body_cut_short_is_a_failure(args.verbose)
         total += test_credentials_go_only_to_graph(args.verbose)
         total += test_redirects_are_answered_not_followed(args.verbose)
         total += test_drip_fed_bodies_meet_the_deadline(args.verbose)

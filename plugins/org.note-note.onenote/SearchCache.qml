@@ -210,7 +210,11 @@ Item {
       }
       root.updated()
     }
-    function onUpdated() { root.updated() }
+    // The status reads the lane's park, nothing else of it: the lane's own
+    // `updated` comes with every job and every second of a park.
+    function onCoolingChanged() {
+      root.updated()
+    }
   }
 
   function search(query, callback) {

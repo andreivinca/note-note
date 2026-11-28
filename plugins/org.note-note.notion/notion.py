@@ -10,21 +10,20 @@ integration in Notion ("Connections") to be visible.
   notion.py setup <file>           -> reads {"token"}; verifies it; stores it -> {"ok","workspace","session"}
   notion.py logout
   notion.py list [--cached|--max-age S] -> {"pages":[{id,title,parent,edited}],"cached":bool}
-  notion.py page <id>              -> {"title","body"(markdown),"editable","reason"}
-  notion.py update <id> <file>     -> reads {"title","body"}; replaces the page's blocks
+  notion.py page <id>              -> {"title","body"(markdown),"editable","reason","edited"}
+  notion.py update <id> <file>     -> reads {"title","body"}; replaces the page's blocks -> {"ok","edited"}
   notion.py create <parentId> <file> -> {"ok":true,"page":{...}}
   notion.py delete <id>            -> archives the page
   notion.py clear-cache
 """
-import json, os, sys, time, urllib.parse, urllib.request, urllib.error, uuid
+import http.client, json, os, sys, time, urllib.parse, urllib.request, urllib.error, uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "lib"))
 sys.path.insert(0, HERE)
 import ratelimit  # noqa: E402
-# The error and IO shape every provider answers with. This script carried its
-# own copies of these until they were lifted into lib/provider_io.py; see its
-# docstring for why one of each is the point.
+# The error and IO shape every provider answers with (lib/provider_io.py; its
+# docstring says why there is one of each).
 from provider_io import (  # noqa: E402
     out, fail, fail_throttled, fail_transient, load_json, save_private, discard, read_payload,
     NoRedirect, THROTTLED_STATUSES, TRANSIENT_STATUSES, read_bounded, read_error_body, STATE_DIR, CACHE_DIR,
@@ -40,10 +39,9 @@ VERSION = "2022-06-28"
 MAX_PAGES = 1000
 MAX_BLOCKS = 300            # per page; more opens read-only
 MAX_BODY = 4 * 1024 * 1024  # one API response
-# Notion's published limit is an average of three requests a second. It used
-# to be kept by sleeping 0.34 s between requests inside one process, which
-# said nothing about the other processes the host may have running at the same
-# moment; the pacer counts them all (lib/ratelimit.py).
+# Notion's published limit is an average of three requests a second, kept
+# across every process the host has running at the moment, not within one:
+# the pacer counts them all (lib/ratelimit.py).
 RATE_KEY = "notion"
 RATE_WINDOWS = [(1, 3)]
 # The integration a run is made under, as the provider last heard it from
@@ -118,9 +116,9 @@ def api(method, path, data=None, tok=None, transient_5xx=True):
     here is the same page, or the same body, twice over. Any other request
     is left to `transient_5xx`, below.
 
-    A 502 used to wait here too; it is a bad gateway rather than a busy
-    account, so it goes back as "transient" with the other server errors and
-    re-runs the one job (lib/provider_io.py).
+    A 502 is a bad gateway rather than a busy account, so it goes back as
+    "transient" with the other server errors and re-runs the one job
+    (lib/provider_io.py).
 
     `transient_5xx` is the caller saying whether running the whole job again
     is safe after an answer that leaves the outcome uncertain. A 502 or a 504
@@ -168,6 +166,10 @@ def api(method, path, data=None, tok=None, transient_5xx=True):
                 return e.code, {"message": raw.decode(errors="replace")[:200]}
         except urllib.error.URLError as e:
             fail("network error: %s" % e.reason)
+        # The connection broke while the body was read: a reset, or a body
+        # cut short of its Content-Length (provider_io.read_bounded).
+        except (OSError, http.client.HTTPException) as e:
+            fail("network error: the answer was cut short (%s)" % (e.__class__.__name__,))
 
     return ratelimit.attempt_loop(RATE_KEY, RATE_WINDOWS, once)
 
@@ -298,7 +300,7 @@ def cmd_page(page_id):
     if status != 200:
         fail(err(pg, status))
     blocks, truncated = fetch_children(page_id, [MAX_BLOCKS])
-    md, _ = notion_md.blocks_to_markdown(blocks)
+    md = notion_md.blocks_to_markdown(blocks)
     # A save replaces the whole page with these blocks written back, so the
     # page opens for editing only when that would put it back as it is.
     reasons = notion_md.unwritable(blocks)
@@ -307,7 +309,10 @@ def cmd_page(page_id):
         reasons.insert(0, "more than %d blocks" % MAX_BLOCKS)
     reason = ("This page holds %s, which Note Note cannot write back, so it opened read-only"
               % ", ".join(reasons)) if reasons else ""
-    out({"title": title_of(pg), "body": md, "editable": not reasons, "reason": reason})
+    # The page's own edit time, read before its blocks: the version of the
+    # text this answers, whatever a listing says meanwhile.
+    out({"title": title_of(pg), "body": md, "editable": not reasons, "reason": reason,
+         "edited": pg.get("last_edited_time", "")})
 
 
 def cmd_update(page_id, path):
@@ -344,18 +349,17 @@ def cmd_update(page_id, path):
     # Body: replace the top-level blocks (children come along with their
     # parents) — new ones in first, old ones out afterwards, and in that order.
     #
-    # Written the other way round this deleted the page and only then converted
-    # the markdown and sent it back, so the note spent a conversion and one
-    # round trip per hundred blocks not existing. Anything that ended the run
-    # inside that window ended it with the note gone and no way back: a 400
-    # from a block Notion will not take is delivered as it stands, and the app
-    # being killed says nothing at all.
+    # The other order would leave the note not existing for a conversion and
+    # one round trip per hundred blocks, and anything that ended the run
+    # inside that window would end it with the note gone and no way back: a
+    # 400 from a block Notion will not take is delivered as it stands, and
+    # the app being killed says nothing at all.
     #
-    # Reversing it is safe because Notion *appends* children: every PATCH
-    # lands after everything already on the page, so the ids recorded here
-    # cannot name anything that was just written and deleting them last cannot
-    # touch it. The worst case becomes the note twice over — visible, and
-    # something the user can fix.
+    # This order is safe because Notion *appends* children: every PATCH lands
+    # after everything already on the page, so the ids recorded here cannot
+    # name anything that was just written and deleting them last cannot touch
+    # it. The worst case is the note twice over — visible, and something the
+    # user can fix.
     for batch in batches:
         status, res = api("PATCH", "/blocks/%s/children" % quoted, batch)
         if status != 200:
@@ -364,7 +368,21 @@ def cmd_update(page_id, path):
         status, res = api("DELETE", "/blocks/" + urllib.parse.quote(b["id"], safe=""))
         if status not in (200, 204):
             fail(err(res, status))
-    out({"ok": True})
+    # The page as this save left it: its edit time is the version the next
+    # listing shows, so the provider's row, the editor and the cached
+    # listing all take it, and the title with it.
+    status, pg = api("GET", "/pages/" + quoted)
+    if status != 200:
+        fail(err(pg, status))
+    edited = pg.get("last_edited_time", "")
+    c = load_cache(None)
+    listed = [page for page in (c or {}).get("pages", []) if page.get("id") == page_id]
+    for page in listed:
+        page["title"] = title_of(pg)
+        page["edited"] = edited
+    if listed:
+        save_cache(c)
+    out({"ok": True, "edited": edited})
 
 
 def cmd_create(parent_id, path):

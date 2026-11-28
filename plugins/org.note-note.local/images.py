@@ -8,26 +8,30 @@ relative (`.assets/name.png`), which the editor resolves through the
 document's base URL. Links pointing anywhere else are the note's own
 business and are left exactly as written.
 
-The one entry is `stage(body, notesDir, noteFile)`, called by the local
-provider's operations on every save; the body is handed over in memory,
-never through argv (docs/security.md rule 2). Staged
+The one entry is `stage(body, notesDir, noteFile, placed)`, called by the
+local provider's operations on every save; the body is handed over in
+memory, never through argv (docs/security.md rule 2). Staged
 files are read through readfile.py (no symlinks, regular files only, capped,
 against a deadline) and written with O_EXCL, so a name in `.assets` is never
 overwritten: the same bytes reuse it, different bytes take the next name.
-Re-copying is idempotent on purpose — autosave runs this every few hundred
-milliseconds while the staged link is still in the editor's document.
+
+The editor keeps showing the staged link until the note is next opened, so
+every autosave until then hands it over again. `placed` is what earlier
+saves of the note copied, by staged link (Provider.qml, `placedImages`): a
+link found there names its copy without reading the staged file again,
+which the clipboard prunes after a while.
 """
 import os
 import re
+import stat
 import sys
 import time
 import urllib.parse
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "lib"))
+from provider_io import PASTE_DIR as STAGING  # noqa: E402
 from readfile import read_capped  # noqa: E402
 
-# Where the clipboard service stages pastes (services/clipboard/Clipboard.qml).
-STAGING = os.environ.get("NOTE_NOTE_PASTE_DIR") or os.path.join(os.path.expanduser("~"), ".cache", "omarchy", "note-note-paste")
 ASSETS = ".assets"
 MAX_IMAGE = 40 * 1024 * 1024      # what the clipboard stages at most
 MAX_SAME_NAME = 100               # distinct contents under one pasted name
@@ -60,8 +64,24 @@ def place(data, name, assets):
     return ""
 
 
-def stage(body, notes_dir, note_file):
-    """Resolve staged assets, or fail the save while the original note survives."""
+def placed_copy(link, note_dir):
+    """`link` when it names a picture an earlier save left in this note's
+    `.assets` — one name in that folder, a regular file there now — else ""."""
+    if not isinstance(link, str) or not link.startswith(ASSETS + "/"):
+        return ""
+    name = link[len(ASSETS) + 1:]
+    if not name or "/" in name or name.startswith("."):
+        return ""
+    try:
+        return link if stat.S_ISREG(os.lstat(os.path.join(note_dir, ASSETS, name)).st_mode) else ""
+    except OSError:
+        return ""
+
+
+def stage(body, notes_dir, note_file, placed):
+    """(body, copied): the body with every staged link resolved to its copy
+    in `.assets`, and those copies by staged link — or a failed save, the
+    note on disk untouched, when a staged picture can be copied nowhere."""
     notes_dir = os.path.realpath(notes_dir)
     note_file = os.path.abspath(note_file)
     if os.path.commonpath([notes_dir, note_file]) != notes_dir:
@@ -79,6 +99,10 @@ def stage(body, notes_dir, note_file):
         if url in moved:
             return "](%s)" % moved[url] if moved[url] else match.group(0)
         name = ""
+        copy = placed_copy(placed.get(url), note_dir)
+        if copy:
+            moved[url] = copy
+            return "](%s)" % copy
         data = read_capped(path, MAX_IMAGE + 1, deadline)
         if len(data) > MAX_IMAGE:
             data = b""
@@ -96,8 +120,7 @@ def stage(body, notes_dir, note_file):
             return match.group(0)                # the staged link still shows
         return "](%s)" % moved[url]
 
-    result = {"body": FILE_LINK.sub(replace, body)}
+    staged = FILE_LINK.sub(replace, body)
     if failed:
         raise OSError("a pasted image could not be copied into the notebook")
-    return result["body"]
-
+    return staged, moved

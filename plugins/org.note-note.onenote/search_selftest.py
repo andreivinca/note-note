@@ -188,6 +188,18 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(self.index.search("anything")["ids"], [])
         self.assertEqual(self.index.sync([page("p1")])["pending"], 1)
 
+    def test_a_cache_that_is_not_a_regular_file_reads_as_empty(self):
+        # It is read under the cache's lock: a symlink must not read another
+        # file as the index, nor a FIFO stall every search.
+        self.put("p1", "original")
+        elsewhere = Path(self.temp.name) / "elsewhere.json"
+        Path(self.index.path).rename(elsewhere)
+        Path(self.index.path).symlink_to(elsewhere)
+        self.assertEqual(self.index.search("original")["ids"], [])
+        Path(self.index.path).unlink()
+        os.mkfifo(self.index.path)
+        self.assertEqual(self.index.search("original")["ids"], [])
+
     def test_concurrent_process_writes_are_merged(self):
         processes = [multiprocessing.get_context("fork").Process(
             target=write_child, args=(self.temp.name, self.index.ticket(page_id), "needle"))

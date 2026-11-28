@@ -14,6 +14,7 @@ import os
 import time
 
 from provider_io import save_private
+import readfile
 
 MAX_PAGES = 3000
 MAX_TEXT_BYTES = 128 * 1024
@@ -187,15 +188,15 @@ class Index:
             os.close(fd)
 
     def read(self):
-        try:
-            with open(self.path, "rb") as source:
-                raw = source.read(MAX_CACHE_BYTES + 1)
-            if len(raw) > MAX_CACHE_BYTES:
-                raise ValueError("search cache exceeds its size limit")
-            state = json.loads(raw)
-        except FileNotFoundError:
+        # Read the one bounded way (lib/readfile.py), under the lock: a
+        # symlink or a FIFO is refused without waiting on it. A cache that
+        # cannot be read is rebuilt.
+        cached = readfile.read_document(self.path, MAX_CACHE_BYTES)
+        if cached.get("error"):
             return empty_state()
-        except (ValueError, UnicodeError):
+        try:
+            state = json.loads(cached["text"])
+        except ValueError:
             return empty_state()
         if (not isinstance(state, dict) or state.get("version") != VERSION
                 or not isinstance(state.get("entries"), dict)

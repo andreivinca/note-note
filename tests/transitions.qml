@@ -319,6 +319,111 @@ ShellRoot {
     app.providers = []
     app.setFilter("")
   }
+  // A plain provider for the workspace cases below: one section of notes,
+  // loaded at once and never converted.
+  function plainProvider(id, titles) {
+    return { id: id, name: id, markdown: false, hasTitle: false, canDelete: true,
+      sections: [{ key: "s", name: id, rows: titles.map(function(title) {
+        return { kind: "note", path: id + ":" + title, title: title }
+      }) }],
+      crumb: function(path) {
+        return id + " › " + path
+      },
+      load: function(path, callback) {
+        callback({ body: path })
+      },
+      save: function(path, title, body, callback) {
+        callback({})
+      },
+      noteEdited: function(path) {},
+      refresh: function() {},
+      saveState: function() {
+        return {}
+      } }
+  }
+  // What the workspace remembers and says, through the workspace itself.
+  function hostSelectionCases() {
+    var app = test.appHost
+    var one = plainProvider("one", ["a"])
+    var two = plainProvider("two", ["needle", "remembered"])
+    app.providers = [one, two]
+    app.activeSection = "one/s"
+    app.filterText = ""
+    app.rebuildRows()
+    app.choosePath("one:a")
+    app.lastNotes = { "two/s": "two:remembered" }
+    app.setFilter("needle")
+    check("a search the open tab cannot answer moves to the tab with the hit and shows it",
+          app.activeKey() === "two/s" && app.currentPath === "two:needle", app.debugState())
+    check("the tab a search moves to is owed no note: the search showed one", !app.defaultOwed)
+    app.setFilter("")
+    app.reconcileNote()
+    check("ending the search leaves the note it found open, not the tab's remembered one",
+          app.currentPath === "two:needle", app.debugState())
+    check("the tab and the crumb on screen are the ones the last rebuild found",
+          app.shownKey === "two/s" && app.currentCrumb === "two › two:needle")
+    app.selectPath("two:remembered")
+    check("opening a note publishes its crumb without a rebuild", app.currentCrumb === "two › two:remembered")
+
+    // A choice the session refuses is not remembered.
+    var settle = null
+    two.rowAction = function(path, id, value, callback) {
+      settle = callback
+    }
+    app.choosePath("two:needle")
+    app.runRowAction({ provider: "two", path: "two:needle", title: "needle" }, { id: "wait" }, "")
+    app.choosePath("two:remembered")
+    check("a note clicked while an operation holds the open one is neither opened nor remembered",
+          app.currentPath === "two:needle" && app.lastNotes["two/s"] === "two:needle",
+          JSON.stringify(app.lastNotes))
+    settle({})
+
+    // A write's failure while nobody looks is said on the next open, every
+    // one of them; what the note on screen was doing is not.
+    app.dismiss()
+    app.reportSession("one: not loaded — the window closed", "note")
+    app.reportSession("one: disk full", "save")
+    app.reportSession("two: delete refused", "save")
+    app.reportSession("one: disk full", "save")
+    app.open("{}")
+    check("the next open says each write that failed while hidden, once, and nothing about loads",
+          app.statusText === "one: disk full · two: delete refused" && app.missedSaveNotices.length === 0,
+          app.statusText)
+
+    // A provider retired takes its account and its running work with it.
+    var owner = Qt.createQmlObject('import QtQuick; QtObject { property string id: "retiree";'
+      + ' property string name: "Retiree"; property var sections: [] }', test)
+    var account = Qt.createQmlObject('import QtQuick; QtObject { property string owner: "retiree" }', test)
+    var kept = Qt.createQmlObject('import QtQuick; QtObject { property string owner: "two" }', test)
+    app.accounts = [account, kept]
+    app.providers = app.providers.concat([owner])
+    var lane = app.queueFor("selftest-retire", owner)
+    var answer = null
+    lane.enqueue({ key: "never-answers", owner: owner, flush: true }, function(ctx) {}, function(result, info) {
+      answer = info
+    })
+    lane.pump()
+    app.retireProvider(owner)
+    check("a retired provider's account goes with it, and no other",
+          app.accounts.length === 1 && app.accounts[0] === kept)
+    check("a retired provider's running job is answered as cancelled and frees its lane",
+          answer !== null && answer.cancelled === true && lane.depth === 0 && lane.writeDepth === 0,
+          JSON.stringify(answer) + " depth " + lane.depth)
+    app.accounts = []
+    kept.destroy()
+
+    // The state file keeps the providers' state as read until they are loaded.
+    app.providerState = { two: { folded: ["x"] } }
+    app.providersLoaded = false
+    app.writeState()
+    check("a state write before the providers are loaded keeps their state as read",
+          JSON.stringify(app.providerState) === JSON.stringify({ two: { folded: ["x"] } }))
+    app.providersLoaded = true
+    app.selectPath("")
+    app.providers = []
+    app.lastNotes = ({})
+    app.rebuildRows()
+  }
   // Two notebooks whose names hash to the same palette slot must not share a
   // colour; a colour the provider named is a brand and stays as given.
   function hostColourCases() {
@@ -520,6 +625,8 @@ ShellRoot {
     property string documentBase: ""
     property var conversions: []
     property var conflictReview: null
+    // What the editor's render could not keep, as NoteEditor.setNote answers it.
+    property string unkept: ""
     function cursorPosition() { return 0 }
     function setCursorPosition(position) {}
     function viewState() { return { cursor: 0, scroll: 0 } }
@@ -531,7 +638,7 @@ ShellRoot {
       title = t
       body = b
       if (shown) {
-        shown(true)
+        shown(true, unkept)
       }
     }
     function snapshotDocument() { return { title: title, body: body, base: documentBase } }
@@ -665,10 +772,19 @@ ShellRoot {
     session.selectPath("test:A")
     provider.loads[5]({ body: "A again" })
     check("a writable load releases the editor again", session.writable && test.sessionReports.length === 1)
+    document.unkept = "This note holds a reserved character, which Note Note cannot write back, so it opened read-only"
+    session.selectPath("test:D")
+    provider.loads[provider.loads.length - 1]({ body: "a\ufffcb" })
+    document.unkept = ""
+    check("a note whose render keeps not all of it opens read-only, whatever its provider says",
+          !session.writable && test.sessionReports[1] === "This note holds a reserved character, which Note Note cannot write back, so it opened read-only",
+          JSON.stringify(test.sessionReports))
+    session.selectPath("test:A")
+    provider.loads[provider.loads.length - 1]({ body: "A again" })
     session.reloadCurrent()
     session.selectPath("test:B")
-    provider.loads[6]({ body: "late reload" })
-    provider.loads[7]({ body: "B" })
+    provider.loads[provider.loads.length - 2]({ body: "late reload" })
+    provider.loads[provider.loads.length - 1]({ body: "B" })
     check("reload and selection share the same generation guard", document.body === "B")
     session.onEdited()
     test.sessionReports = []
@@ -676,6 +792,93 @@ ShellRoot {
     provider.deletions.shift()({ error: "delete refused" })
     check("failed delete preserves the editable unsaved note", session.dirty && document.body === "B" && session.writable)
     check("the session reports a failed delete exactly once", test.sessionReports.join("|") === "Test: delete refused")
+  }
+
+  // A note's version, a delete beside an open edit, and a recovered draft
+  // under a path that changed, through a session of their own.
+  QtObject {
+    id: versionProvider
+    property string id: "versions"
+    property string name: "Versions"
+    property var loads: []
+    property var saves: []
+    property var deletions: []
+    property var listed: ({})
+    function load(path, callback) {
+      loads.push(callback)
+      return { cancel: function() {} }
+    }
+    function save(path, title, body, callback, options) {
+      saves.push(callback)
+    }
+    function remove(path, callback) {
+      deletions.push(callback)
+    }
+    function noteEdited(path) {}
+  }
+  property var versionReports: []
+  Notes.NoteSession {
+    id: versionSession
+    editor: document
+    providerFor: function(path) {
+      return versionProvider
+    }
+    versionFor: function(path) {
+      return versionProvider.listed[path] || ""
+    }
+    report: function(message, kind) {
+      test.versionReports.push(message)
+    }
+  }
+  function versionCases() {
+    var before = document.conversions.length
+    versionProvider.listed = { "versions:A": "vA", "versions:B": "vB" }
+    versionSession.selectPath("versions:A")
+    versionProvider.loads.shift()({ body: "A" })
+    document.body = "A, edited"
+    versionSession.onEdited()
+    versionSession.selectPath("versions:B")
+    versionProvider.loads.shift()({ body: "B" })
+    versionSession.selectPath("versions:A")
+    check("a note shown from its draft holds no version of the note shown before it",
+          versionSession.loadedVersion === "", versionSession.loadedVersion)
+    document.conversions.splice(before)[0]("A, edited", true)
+    versionProvider.saves.shift()({})
+    versionSession.reconcile(true, "vA")
+    check("and takes its listed version once its save has landed, without a reload",
+          versionSession.loadedVersion === "vA" && versionProvider.loads.length === 0)
+
+    versionSession.selectPath("versions:B")
+    versionProvider.loads.shift()({ body: "B" })
+    versionSession.selectPath("versions:gone")
+    test.versionReports = []
+    versionProvider.loads.shift()({ error: "gone" })
+    versionSession.reconcile(true, "vgone")
+    check("a failed load is not asked again by every listing",
+          versionProvider.loads.length === 0 && test.versionReports.length === 1, test.versionReports.join("|"))
+
+    versionSession.selectPath("versions:A")
+    versionProvider.loads.shift()({ body: "A" })
+    document.body = "A, typed before a delete"
+    versionSession.onEdited()
+    versionSession.remove("versions:B", function(result) {})
+    check("deleting another note saves the open one first, before the delete holds it still",
+          document.conversions.length === before + 1 && versionSession.locked)
+    versionProvider.deletions.shift()({})
+    document.conversions.splice(before)[0]("A, typed before a delete", true)
+    versionProvider.saves.shift()({})
+    check("and the open note's save lands", !versionSession.dirty && !versionSession.busy)
+
+    versionSession.selectPath("versions:provisional")
+    versionSession.replacePath("versions:provisional", "versions:real", null)
+    versionProvider.loads.shift()({ body: "recovered", recovered: true })
+    check("a recovered draft is filed under the note's path as it is now",
+          !!versionSession.drafts["versions:real"] && !versionSession.drafts["versions:provisional"],
+          JSON.stringify(Object.keys(versionSession.drafts)))
+    versionSession.cancelPendingSave("versions:real")
+    versionSession.dirty = false
+    versionSession.currentPath = ""
+    document.body = "B"
   }
 
   QtObject {
@@ -1249,28 +1452,35 @@ ShellRoot {
         check("local create commit", !!created.path, created.error)
         var path = created.path, order = []
         var staged = "![](file://" + Platform.pasteDir + "/image.png)"
-        local.save(path, "A", staged, function(saved) { order.push(1); check("image save commits", !saved.error, saved.error) })
-        local.save(path, "B", "newest text", function(saved) {
-          order.push(2)
-          check("image and image-free saves are ordered", order.join(",") === "1,2")
-          files.write(local.notesRoot + "/External.md", "---\ntitle: External changed\n---\nexternal content", function(result) {
-            check("external edit fixture committed", !result.error)
-            watchCheck.start()
-          })
-          local.load(path, function(loaded) {
-            check("older staging cannot overwrite newer text", loaded.body === "newest text", JSON.stringify(loaded))
-            local.save(path, "C", staged, function(answer) { order.push(3) })
-            local.remove(path, function(removed) {
-              check("delete waits for an active image save", !removed.error && order.join(",") === "1,2,3")
-              local.load(path, function(missing) {
-                check("delete cannot be undone by a late stage", !!missing.error)
-                local.save(path, "stale", "stale", function(failed) {
-                  check("failed write is reported", !!failed.error)
-                  test.localFinished = true
+        local.load(path, function(opened) {
+          local.save(path, "A", staged, function(saved) {
+            order.push(1)
+            check("image save commits", !saved.error, saved.error)
+          }, { view: opened.view })
+          local.save(path, "B", "newest text", function(saved) {
+            order.push(2)
+            check("image and image-free saves are ordered", order.join(",") === "1,2")
+            files.write(local.notesRoot + "/External.md", "---\ntitle: External changed\n---\nexternal content", function(result) {
+              check("external edit fixture committed", !result.error)
+              watchCheck.start()
+            })
+            local.load(path, function(loaded) {
+              check("older staging cannot overwrite newer text", loaded.body === "newest text", JSON.stringify(loaded))
+              local.save(path, "C", staged, function(answer) {
+                order.push(3)
+              }, { view: loaded.view })
+              local.remove(path, function(removed) {
+                check("delete waits for an active image save", !removed.error && order.join(",") === "1,2,3")
+                local.load(path, function(missing) {
+                  check("delete cannot be undone by a late stage", !!missing.error)
+                  local.save(path, "stale", "stale", function(failed) {
+                    check("failed write is reported", !!failed.error)
+                    test.localFinished = true
+                  }, { view: loaded.view })
                 })
               })
             })
-          })
+          }, { view: opened.view })
         })
       })
     })
@@ -1522,7 +1732,6 @@ ShellRoot {
     property var jobs: []
     property int revision: 0
     function enqueue(job, run, done) { recordingLane.jobs.push({ job: job, done: done }) }
-    function pendingFor(owner, writes) { return 0 }
     function cancelOwner(owner) {}
     function settle(answer) { recordingLane.jobs.shift().done(answer, { cancelled: answer === null }) }
   }
@@ -1604,8 +1813,11 @@ ShellRoot {
     recordingLane.settle({ error: "refused" })
     check("a failed Sticky save keeps the stored text", sticky.notes[0].body === "old" && answers[0].error === "refused")
     sticky.save("sticky:a", "", "new", function(result) { answers.push(result) })
-    recordingLane.settle({ ok: true })
+    recordingLane.settle({ ok: true, modified: "2" })
     check("a Sticky save that landed updates the stored text", sticky.notes[0].body === "new" && !answers[1].error)
+    check("a Sticky save answers the note's new stamp, the version its row now shows",
+          answers[1].version === "2" && sticky.notes[0].modified === "2" && sticky.sections[0].rows[0].version === "2",
+          JSON.stringify(answers[1]))
     sticky.remove("sticky:a", function(result) { answers.push(result) })
     check("a Sticky delete keeps the note until the backend answers", sticky.notes.length === 1)
     recordingLane.settle(null)
@@ -1625,8 +1837,15 @@ ShellRoot {
     recordingLane.settle({ error: "refused" })
     check("a failed Notion save keeps the stored page", notion.pages[0].title === "Old" && replies[0].error === "refused")
     notion.save("notion:p", "New", "new", function(result) { replies.push(result) })
-    recordingLane.settle({ ok: true })
+    recordingLane.settle({ ok: true, edited: "2" })
     check("a Notion save that landed updates the stored page", notion.pages[0].title === "New" && notion.bodies.p.body === "new")
+    check("a Notion save answers the page's new edit time, the version its page now has",
+          replies[1].version === "2" && notion.pages[0].edited === "2", JSON.stringify(replies[1]))
+    var reopened = null
+    notion.load("notion:p", function(result) { reopened = result })
+    check("the page as saved opens from the provider's copy, with no request",
+          reopened !== null && reopened.body === "new" && reopened.version === "2" && recordingLane.jobs.length === 0,
+          JSON.stringify(reopened))
     notion.remove("notion:p", function(result) { replies.push(result) })
     recordingLane.settle(null)
     check("a cancelled Notion delete is a failure and keeps the page", notion.pages.length === 1 && /cancelled/.test(replies[2].error))
@@ -2800,6 +3019,7 @@ ShellRoot {
   function noteCases() {
     unsavedTitleCases()
     sessionCases()
+    versionCases()
     mergeCases()
     lifecycleCases()
     editabilityCases()
@@ -2851,6 +3071,7 @@ ShellRoot {
         if (test.appHost) {
           test.check("host reads framed configuration at startup", test.appHost.configReady && test.appHost.providers.length === 0)
           test.hostSearchCases()
+          test.hostSelectionCases()
           test.hostFooterCases()
           test.hostColourCases()
           test.hostOrderingCases()

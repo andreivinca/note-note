@@ -1,6 +1,6 @@
 """Command line for the QML side: one conversion per run, payload on stdin.
 
-    python3 -m qthtml to-html      [--highlight '#f9e2af'] [--code-background '#313244']
+    python3 -m qthtml to-html      [--highlight '#f9e2af'] [--code-background transparent]
                                    [--code-chip '#2a2c3c'] [--base /dir]
     python3 -m qthtml to-markdown  [--base /dir] [--as-text BLOCK]
 
@@ -15,8 +15,10 @@ paragraphs its lines would be — the code block tool toggling off (see
 Both directions answer with one JSON object. `to-markdown` answers with the
 Markdown, the document block each line came from, and how many blocks there
 are — which is what lets the toolbar turn a caret position into a Markdown
-line. `to-html` carries one string, `{"html": …}`, and is framed anyway, for
-a reason that has nothing to do with what it carries: a run that dies writes
+line. `to-html` answers `{"html": …, "reason": …}`: the note's HTML, and why
+it opens read-only — what in it the editor cannot write back, in the status
+line's words — or "" when it can be edited. The frame matters for a reason
+beyond what it carries: a run that dies writes
 nothing, and raw text has no failed answer that could not also be a real one
 — an empty note converts to an empty string, and so does a crash. The frame
 is what tells the two apart, and telling them apart is what stops a
@@ -33,9 +35,9 @@ import sys
 
 if __package__ in (None, ""):                      # run as a path, not a module
     sys.path.insert(0, __file__.rsplit("/", 2)[0])
-    from qthtml import convert, dialect, to_html
+    from qthtml import convert, dialect, render, unkept_reason
 else:
-    from . import convert, dialect, to_html
+    from . import convert, dialect, render, unkept_reason
 
 # One note; far above any note the editor will open, and bounded on purpose.
 MAX_BYTES = 8 * 1024 * 1024
@@ -72,9 +74,9 @@ def main(argv=None):
     text = payload.decode("utf-8", "replace")
 
     if direction == "to-html":
-        json.dump({"html": to_html(text, highlight=options["highlight"],
-                                   code_background=options["code_background"],
-                                   code_chip=options["code_chip"], base=options["base"])}, sys.stdout)
+        html, lost = render(text, highlight=options["highlight"], code_background=options["code_background"],
+                            code_chip=options["code_chip"], base=options["base"])
+        json.dump({"html": html, "reason": unkept_reason(lost)}, sys.stdout)
     else:
         as_text = int(options["as_text"]) if options["as_text"] is not None else None
         json.dump(convert(text, options["base"], as_text), sys.stdout)

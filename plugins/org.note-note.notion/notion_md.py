@@ -188,7 +188,7 @@ def unwritable(blocks):
     # The trip itself: the page's Markdown written back as blocks. A refusal
     # there is a reason in its own right, never an error loading the page.
     try:
-        written = markdown_to_blocks(blocks_to_markdown(blocks)[0])
+        written = markdown_to_blocks(blocks_to_markdown(blocks))
     except Unkept as error:
         return [error.what]
     except ValueError:
@@ -206,12 +206,12 @@ def _item_text(text, indent):
 
 
 def blocks_to_markdown(blocks, depth=0):
-    """blocks: [{type, <type>: {...}, children: [...]}] -> (markdown, editable).
+    """blocks: [{type, <type>: {...}, children: [...]}] -> markdown.
 
-    `editable` is the block types alone; `unwritable` is the whole answer,
-    from the round trip, and is what decides whether the page opens for
-    editing (notion.py, cmd_page)."""
-    lines, editable, prev = [], True, None
+    A block of a type with no Markdown form is shown as a placeholder;
+    `unwritable` decides whether the page opens for editing (notion.py,
+    cmd_page)."""
+    lines, prev = [], None
     pad = "  " * depth
     for b in blocks:
         t = b.get("type")
@@ -219,7 +219,6 @@ def blocks_to_markdown(blocks, depth=0):
         text = rich_to_md(body.get("rich_text"))
         kids = b.get("children") or []
         if t not in SUPPORTED:
-            editable = False
             lines.append(pad + "[unsupported: %s]" % t)
             prev = t
             continue
@@ -277,10 +276,7 @@ def blocks_to_markdown(blocks, depth=0):
             lines.append(pad + fence)
             lines.append("")
         if kids:
-            sub, ok = blocks_to_markdown(kids, depth + 1)
-            if not ok:
-                editable = False
-            lines.extend(sub.split("\n"))
+            lines.extend(blocks_to_markdown(kids, depth + 1).split("\n"))
         prev = t
     # tidy blank runs
     out, blank = [], True
@@ -293,7 +289,7 @@ def blocks_to_markdown(blocks, depth=0):
             blank = True
     while out and out[-1] == "":
         out.pop()
-    return "\n".join(out), editable
+    return "\n".join(out)
 
 
 # ---------------------------------------------------------------- markdown -> blocks

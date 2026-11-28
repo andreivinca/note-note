@@ -240,6 +240,13 @@ A OneNote page with images used to open read-only, because a save rewrote the
 whole page body and could only have dropped them. Now ctrl+v pastes a picture
 from the clipboard and a page with images is editable.
 
+A picture is the paste only when the clipboard holds no text beside it. A
+spreadsheet's cells, or a document's selection, come with a picture of how
+they looked; pasting that picture loses the text, so the text wins
+(`NoteEditor.paste`). A pasted picture goes in on a line of its own, in
+place of the selection: the caret's line is split around it, its text
+keeping its own block format (`insertImageBlock`, cpp/textblocks.h).
+
 What makes it safe is that a save never mentions an unchanged image. Handing
 an image back by its own resource URL was tried and *rejected*: OneNote copies
 the resource each time (re-encoding it), and a copy of a resource it has not
@@ -319,12 +326,32 @@ stdin, staged files read symlink-free and bounded, written with `O_EXCL` —
 the same bytes reuse a name, different bytes take the next — so the
 autosave that runs every few hundred milliseconds is idempotent). A `file://`
 link pointing anywhere else is the author's own and is left exactly as
-written, and the note is written even when a copy fails, with a warning and
-the staged link still standing. The editor resolves the relative links
-through `TextEdit.baseUrl`, set from the `base` that `load()` now returns,
-so nothing rewrites the body on the way in — and it keeps showing the staged
-file until the note is next opened, the same bargain the OneNote provider
-makes with its uploads.
+written. A picture that cannot be copied fails the save: the note on disk
+stays as it was, and the editor keeps the draft. The editor resolves the
+relative links through `TextEdit.baseUrl`, set from the `base` that `load()`
+returns, so nothing rewrites the body on the way in — and it keeps showing
+the staged file until the note is next opened, the same bargain the OneNote
+provider makes with its uploads. Every save until then hands the staged link
+over again, so the provider remembers which copy each save made (`placed`)
+and names it on the next: the staged file is read once, and its pruning
+cannot stop a note that already holds the copy from saving.
+
+### A local save merges with what changed the file on disk
+
+*Considered:* writing the editor's note over the file, as long as the
+watcher reloads a note another program changed. *Rejected:* the reload
+waits for a note with no unsaved edits, so an edit made elsewhere while the
+note is being typed into was written over by the next autosave. *Considered:*
+refusing a save whose file changed. *Rejected:* the draft would then fail on
+every save, with no way to see or keep the other edit. *Chosen:* the local
+provider gives each opened note an editing `view` and keeps, under it, the
+note as that editor last read or wrote it. A save whose file is still as
+that baseline has it writes the editor's note; one whose file changed is
+merged three ways by `lib/notemerge` (`operations.py`, `saved_note`) — edits
+apart from each other's are both kept and the host reloads the note, edits
+to the same lines come back as the conflict view, with nothing written. The
+baseline lives as long as the provider, like the host's own drafts, and is
+in memory only.
 
 ### Indent on plain text is non-breaking spaces
 
@@ -551,8 +578,9 @@ being turned off — with no result, and the providers used to pass that on as
 nobody was told. Superseded still answers `{}`, since the newer save carries
 the intent, but cancelled answers `{ error }` (`unsentSave`), which is what
 "an accepted save finishes or fails out loud" means. Turning a provider off
-while its note holds unflushed edits drops them and says so, rather than
-flushing them into a conversion whose answer would find the provider gone.
+while its note holds unflushed edits flushes them first, and the provider
+goes only once every accepted write has settled (`ProviderLifecycle`), so no
+conversion's answer finds the provider gone.
 
 ### The converter's answer is framed, so a failure cannot read as an empty note
 
@@ -739,19 +767,19 @@ draw the rest unquoted or out of its list, and the next autosave wrote that
 over the file. Now it names each such construct as it renders
 (`qthtml.writer.unkept`, the renderer's own account, so the display and the
 report cannot drift), shows it — raw HTML as its source, in a code block —
-and the local provider's load answers `editable: false` with the names in
-its `reason`. *Considered:* refusing to display such a note through the
-converter-failure path. *Rejected:* that hides the content the rule exists
-to protect; read-only shows it and changes nothing.
+and the note opens read-only with the names in its reason: the converter's
+`to-html` answers that reason beside the HTML, and the note session opens
+the note read-only with it. *Considered:* refusing to display such a note
+through the converter-failure path. *Rejected:* that hides the content the
+rule exists to protect; read-only shows it and changes nothing.
 
-The check is the local provider's own, made in its read (operations.py):
-which notes may change is each provider's to say, and the host holds no
-provider's policy. Only the local provider writes the editor's Markdown over
-the note as it is; OneNote's and Notion's writers keep or refuse what they
-cannot write. It costs a second render of the note as it opens, in the
-provider's process. *Considered:* the host deciding from the editor's own
-render, one render instead of two. *Rejected:* that puts a provider's policy
-in the host. A table in a quote or
+The check belongs to the editor's render, not to a provider: every provider
+saves what the editor shows, so what the editor cannot show as it is would
+be written back changed whoever stores the note — a character the dialect
+reserves (U+FFFC) is lost in a OneNote page as surely as in a file. One
+render answers both the HTML and what it could not keep, so the display and
+the report cannot drift. A provider whose own writer cannot keep something
+still refuses it in its save (OneNote's `unkept_formatting`). A table in a quote or
 a list item is read as GitHub reads it (mistune's `table_in_quote` and
 `table_in_list`), or a quoted table would collapse into one line of pipes
 without ever being reported.

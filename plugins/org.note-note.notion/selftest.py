@@ -25,6 +25,7 @@ and answer at its opener instead, or from a server on 127.0.0.1
 import argparse
 import contextlib
 import email.message
+import http.client
 import io
 import json
 import os
@@ -52,6 +53,7 @@ PAGE_ID = "11111111-2222-3333-4444-555555555555"
 TITLE = "Shopping"
 OLD_IDS = ["block-one", "block-two", "block-three"]
 BODY = "# Milk\n\nand bread\n"
+EDITED = "2026-11-28T10:05:00.000Z"
 
 
 def check(name, ok, detail=""):
@@ -105,7 +107,8 @@ class Notion:
             return self.create_status, {"id": "made", "properties": {}, "parent": {}}
         if method == "GET" and path.startswith("/pages/"):
             return 200, {"properties": {"Name": {"type": "title",
-                                                 "title": [{"plain_text": TITLE}]}}}
+                                                 "title": [{"plain_text": TITLE}]}},
+                         "last_edited_time": EDITED}
         if method == "GET" and path.startswith("/blocks/"):
             return 200, {"results": self.old, "has_more": False}
         if method == "PATCH" and path.endswith("/children"):
@@ -186,7 +189,8 @@ def test_happy_path_deletes_what_it_recorded(verbose):
     fake = Notion()
     answer, code = run_update(fake)
     failures = 0
-    failures += check("update succeeds", code is None and answer == {"ok": True},
+    failures += check("update succeeds and answers the page's edit time as it left it",
+                      code is None and answer == {"ok": True, "edited": EDITED},
                       "exit %r, answered %r" % (code, answer))
     failures += check("deletes exactly the recorded ids", fake.deleted() == OLD_IDS,
                       "deleted %r" % (fake.deleted(),))
@@ -264,7 +268,7 @@ def run_create(fake, parent_id="parent-page", title="New", body=BODY):
 def test_a_create_is_never_repeated(verbose):
     """A create must refuse the "transient" re-run, and a save must accept it.
 
-    `kind: "transient"` re-runs the whole job three times. That is right for a
+    `kind: "transient"` runs the whole job up to three times. That is right for a
     body replace, which lands on known ids and is the same operation however
     often it runs — and wrong for `POST /pages`, because a 502 or a 504 is the
     gateway losing the *answer* to a page Notion may already have created. Run
@@ -563,7 +567,8 @@ class Workspace:
                 self.created.append(data)
             return status, {"id": "made-%d" % len(self.created), "properties": {}, "parent": {}}
         if method == "GET" and path.startswith("/pages/"):
-            return 200, {"properties": {"Name": {"type": "title", "title": [{"plain_text": TITLE}]}}}
+            return 200, {"properties": {"Name": {"type": "title", "title": [{"plain_text": TITLE}]}},
+                         "last_edited_time": EDITED}
         if method == "GET" and path.startswith("/blocks/"):
             return 200, {"results": [dict(block, has_children=False) for block in self.blocks], "has_more": False}
         if method == "PATCH" and path.endswith("/children"):
@@ -654,13 +659,13 @@ def test_an_uncertain_write_is_never_sent_twice(verbose):
     # afresh, so the append that did land is replaced with everything else.
     with fresh_budget(), patch.object(notion.OPENER, "open", workspace.open):
         answer, code, _ = run_command(notion.cmd_update, PAGE_ID, payload())
-    failures += check("the job run again leaves the new body once", answer == {"ok": True}
+    failures += check("the job run again leaves the new body once", answer.get("ok") is True
                       and workspace.texts() == ["Milk", "and bread"], "%r, %r" % (answer, workspace.texts()))
 
     workspace = Workspace({"append": [429]})
     with fresh_budget(), patch.object(notion.OPENER, "open", workspace.open):
         answer, _, _ = run_command(notion.cmd_update, PAGE_ID, payload())
-    failures += check("a refused append is sent again in place", answer == {"ok": True}
+    failures += check("a refused append is sent again in place", answer.get("ok") is True
                       and workspace.texts() == ["Milk", "and bread"], "%r, %r" % (answer, workspace.texts()))
     if verbose:
         print("  last run: %r" % (workspace.calls,))
@@ -753,6 +758,62 @@ def test_logout_says_what_it_could_not_remove(verbose):
     return failures
 
 
+def test_a_save_leaves_the_page_as_the_listing_will_show_it(verbose):
+    """A page's version is its edit time. The page opens with its own, read
+    with its blocks, and a save answers the one it left the page with and
+    writes it, with the title, into the cached listing — so neither the
+    next listing nor a cached one makes the app reload its own save or put
+    the old title back."""
+    notion.save_private(notion.TOKEN_FILE, {"token": "secret", "workspace": "Test"})
+    failures = 0
+    opened, code = call(Notion(), notion.cmd_page, PAGE_ID)
+    failures += check("a page opens with its own edit time", code is None and opened.get("edited") == EDITED,
+                      "exit %r, %r" % (code, opened))
+    notion.save_cache({"pages": [{"id": PAGE_ID, "title": "Old title", "parent": "", "edited": "earlier"},
+                                 {"id": "other", "title": "Other", "parent": "", "edited": "earlier"}],
+                       "fetched": time.time()})
+    answer, code = run_update(Notion(), title=TITLE)
+    cached, _ = call(Notion(), notion.cmd_list, True)
+    pages = {page["id"]: page for page in cached.get("pages", [])}
+    failures += check("the cached listing holds the saved title and edit time",
+                      pages.get(PAGE_ID, {}).get("title") == TITLE and pages[PAGE_ID].get("edited") == EDITED
+                      and pages.get("other", {}).get("edited") == "earlier", "%r" % (cached,))
+    notion.discard(notion.CACHE)
+    run_update(Notion(), title=TITLE)
+    failures += check("a save writes no cached listing where none was kept", not os.path.exists(notion.CACHE))
+    print("a saved page is the page the listing shows")
+    print("  %d checks failed" % failures if failures else "  all green")
+    return failures
+
+
+def test_a_body_cut_short_is_a_network_error(verbose):
+    """A body that ends before its Content-Length is a broken answer
+    (provider_io.read_bounded), and is told as the network error it is."""
+    failures = 0
+
+    class Cut(io.BytesIO):
+        status = 200
+
+        def read1(self, size=-1):
+            raise http.client.IncompleteRead(b"{", 10)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    for broken in (lambda req, timeout=None: Cut(b""),
+                   lambda req, timeout=None: (_ for _ in ()).throw(ConnectionResetError("reset"))):
+        with fresh_budget(), patch.object(notion.OPENER, "open", broken):
+            answer, code, _ = run_command(notion.api, "GET", "/users/me", None, "secret")
+        failures += check("a broken answer is a network error", code == 1 and "network error" in answer.get("error", ""),
+                          "exit %r, %r" % (code, answer))
+    print("an answer cut short")
+    print("  %d checks failed" % failures if failures else "  all green")
+    return failures
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("-v", "--verbose", action="store_true")
@@ -773,6 +834,8 @@ def main():
         total += test_the_secret_goes_to_notion_only(args.verbose)
         total += test_a_drip_fed_answer_ends_at_the_deadline(args.verbose)
         total += test_logout_says_what_it_could_not_remove(args.verbose)
+        total += test_a_save_leaves_the_page_as_the_listing_will_show_it(args.verbose)
+        total += test_a_body_cut_short_is_a_network_error(args.verbose)
     finally:
         import shutil
         shutil.rmtree(WORK, ignore_errors=True)

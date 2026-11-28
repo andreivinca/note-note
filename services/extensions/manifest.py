@@ -202,9 +202,25 @@ def manifests(catalog, request):
 
 
 def enabled(package, settings):
+    """The user's choice where the settings make one, as the application reads
+    them: an object entry whose `enabled` is true or false. Any other entry
+    leaves the package's default, as the application uses its default for a
+    setting it cannot use (services/settings/settings.js)."""
     if package["id"] == PROTECTED:
         return True
-    return settings.get(package["id"], {}).get("enabled", package["builtin"] or not package["executable"])
+    entry = settings.get(package["id"])
+    if isinstance(entry, dict) and isinstance(entry.get("enabled"), bool):
+        return entry["enabled"]
+    return package["builtin"] or not package["executable"]
+
+
+def plugin_settings(request):
+    """The `plugins` group the request carries: the user's entries by package ID."""
+    settings = request.get("settings", {})
+    plugins = settings.get("plugins", {}) if isinstance(settings, dict) else None
+    if not isinstance(plugins, dict):
+        raise ValueError("settings.plugins must be an object")
+    return plugins
 
 
 def accepted(catalog, found, settings):
@@ -289,7 +305,7 @@ def one_of_a_kind(catalog):
 def discover(request):
     catalog = {kind: [] for kind in KINDS}
     catalog["diagnostics"] = []
-    settings = request.get("settings", {}).get("plugins", {})
+    settings = plugin_settings(request)
     for package in accepted(catalog, manifests(catalog, request), settings):
         admit(catalog, package, package["root"], package["id"])
     loose_themes(catalog, Path(request["themesRoot"]))

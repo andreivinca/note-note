@@ -23,10 +23,13 @@ Item {
   // clipboard could not be read or the picture could not be staged, for
   // the editor to say rather than paste nothing in silence.
 
-  // Does the clipboard hold a picture?  callback(true|false)
-  // Cheap: it only asks the compositor what types are on offer.
+  // Does the clipboard hold a picture, and does it hold text beside it?
+  // callback(image, text), each true or false. Cheap: it only asks the
+  // compositor what types are on offer.
   function hasImage(callback) {
-    Platform.backend.readClipboard("types", function(result) { callback(!!(result && result.image)) })
+    Platform.backend.readClipboard("types", function(result) {
+      callback(!!(result && result.image), !!(result && result.text))
+    })
   }
 
   // The clipboard's image, written into the staging directory:

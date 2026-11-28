@@ -5,7 +5,6 @@ import "../design"
 Item {
   id: root
   property string filterText: ""
-  property color background: Colors.menu.background
   property color foreground: Colors.menu.text
   property color accent: Colors.accent
   property string fontFamily: Style.font.menuFamily

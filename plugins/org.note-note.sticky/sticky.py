@@ -92,14 +92,18 @@ def cmd_update(note_id, path):
     if status not in (200, 201):
         fail((res.get("error") or {}).get("message", "Graph error %s" % status) if isinstance(res.get("error"), dict)
              else str(res.get("error", status)))
-    # Keep the cache in step so a reopen shows the edit even before a refresh.
+    # The note's new stamp, from the message the PATCH answers with: the
+    # provider's row and the editor's version both take it, so the next
+    # listing finds the note as this save left it. The cache keeps in step
+    # so a reopen shows the edit even before a refresh.
+    modified = res.get("lastModifiedDateTime", "")
     c = msgraph.load_for_session(CACHE, {"notes": []}, MAX_CACHE)
     for n in c.get("notes", []):
         if n["id"] == note_id:
             n["body"] = body
-            n["modified"] = res.get("lastModifiedDateTime", n.get("modified", ""))
+            n["modified"] = modified or n.get("modified", "")
     msgraph.save_for_session(CACHE, c)
-    out({"ok": True})
+    out({"ok": True, "modified": modified})
 
 
 def cmd_create():

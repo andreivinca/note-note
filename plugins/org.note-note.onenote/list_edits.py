@@ -19,6 +19,7 @@ from onenote_md import Converter, Node
 from onenote_patch import LISTS, children, parse, serialize, text, walk
 from revision_objects import CHILDREN, properties, references
 from onenote_web import WebError
+import htmltables
 import liststyles
 import textcolor
 
@@ -146,7 +147,7 @@ def rows(node, depth=0, style="", start=0, group=0):
     if node.tag in LISTS:
         group = group or id(node)
         style = liststyles.from_attributes(node.attrs, liststyles.default(node.tag == "ol"))
-        start = int(node.attrs.get("start", "1"))
+        start = htmltables.list_start(node)
         for child in children(node):
             result.extend(rows(child, depth + 1, style, start, group))
             if child.tag == "li":

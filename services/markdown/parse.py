@@ -1,13 +1,15 @@
 """Markdown -> AST for the providers, on top of the vendored mistune.
 
-Parses the dialect Qt's TextEdit writes: GitHub task lists, tables (inside
-quotes and list items too, where GitHub reads them),
-~~strikethrough~~, ==highlight== (mark), and `_underline_` (Qt stores
-underline as _x_, italic as *x*). Where no delimiter can mark a selection —
-inside a word, around an underscore — the editor writes the HTML tag that
-says the same (`<u>`, `<strong>`, `<em>`, `<s>`, `<mark>`), read here as the
-token the delimiter would have made. Backslash escapes come out resolved, soft wraps appear as `softbreak`
-and "two spaces + newline" as `linebreak`. Renderers live with the providers.
+Parses the dialect the notes are kept in, the one qthtml.reader writes:
+GitHub task lists, tables (inside quotes and list items too, where GitHub
+reads them), ~~strikethrough~~, ==highlight== (mark), and `_underline_`
+(the reader writes underline as _x_, italic as *x*). Where no delimiter can
+mark a selection — inside a word, around an underscore — the reader writes
+the HTML tag that says the same (`<u>`, `<strong>`, `<em>`, `<s>`, `<mark>`),
+read here as the token the delimiter would have made. Backslash escapes come
+out resolved, soft wraps appear as `softbreak` and "two spaces + newline" (or
+a backslash before the newline) as `linebreak`. Renderers live with the
+providers.
 """
 import os
 import re
@@ -15,9 +17,9 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mistune  # noqa: E402
-from mistune.helpers import PREVENT_BACKSLASH  # noqa: E402
 from mistune.plugins.table import table_in_list, table_in_quote  # noqa: E402
 import htmltables  # noqa: E402
+import tagpairs  # noqa: E402
 import textcolor  # noqa: E402
 import audio  # noqa: E402
 
@@ -48,30 +50,45 @@ def _underline_plugin(md):
 
 def _parse_format_tag(inline, m, state):
     # Up to the tag that closes this one, counting nested tags of the same
-    # name; an escaped `\<` is text, not a tag. Unclosed, it is the HTML
-    # it would have been without this rule.
+    # name (tagpairs). Unclosed, it is the HTML it would have been without
+    # this rule.
     name = m.group(0)[1:-1].lower()
-    tags = re.compile(PREVENT_BACKSLASH + r"(<(/?)%s>)" % name, re.I)
-    depth = 1
-    for tag in tags.finditer(state.src, m.end()):
-        depth += -1 if tag.group(2) else 1
-        if depth:
-            continue
-        child = state.copy()
-        child.src = state.src[m.end():tag.start(1)]
-        state.append_token({"type": htmltables.INLINE_TAGS[name], "children": inline.render(child)})
-        return tag.end()
-    state.append_token({"type": "inline_html", "raw": m.group(0)})
-    return m.end()
+    closing = tagpairs.closing_tags(state, name, "<%s>" % name, "</%s>" % name).get(m.end())
+    if closing is None:
+        state.append_token({"type": "inline_html", "raw": m.group(0)})
+        return m.end()
+    child = state.copy()
+    child.src = state.src[m.end():closing[0]]
+    state.append_token({"type": htmltables.INLINE_TAGS[name], "children": inline.render(child)})
+    return closing[1]
 
 
 def _format_tag_plugin(md):
     md.inline.register("format_tag", FORMAT_TAG_PATTERN, _parse_format_tag, before="inline_html")
 
 
+# A line break takes the spaces and tabs that start the next line with it,
+# as CommonMark says, and nothing else. mistune's own rules take any white
+# space, which would take out of the text the U+00A0 run that indents a
+# line after a break (the dialect's indent, mdtext.escape_line_start).
+def _parse_linebreak(inline, m, state):
+    state.append_token({"type": "linebreak"})
+    return m.end()
+
+
+def _parse_softbreak(inline, m, state):
+    state.append_token({"type": "softbreak"})
+    return m.end()
+
+
+def _breaks_plugin(md):
+    md.inline.register("linebreak", r"(?:\\| {2,})\n[ \t]*", _parse_linebreak)
+    md.inline.register("softbreak", r" *\n[ \t]*", _parse_softbreak)
+
+
 _md = mistune.create_markdown(renderer=None, plugins=[
     "task_lists", "strikethrough", "table", table_in_quote, table_in_list, "mark",
-    _underline_plugin, _format_tag_plugin, textcolor.plugin, audio.plugin])
+    _underline_plugin, _format_tag_plugin, textcolor.plugin, audio.plugin, _breaks_plugin])
 
 # A display width the author chose, written right after an image the way
 # pandoc writes attributes: `![alt](pic.png){width=320}`. mistune leaves it

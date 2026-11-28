@@ -129,6 +129,13 @@ private slots:
         qputenv("HOST_XDG_STATE_HOME", "relative-path");
         QCOMPARE(Environment::current().configHome, QDir::homePath() + "/.config");
         QCOMPARE(Environment::current().stateHome, QDir::homePath() + "/.local/state");
+        // A trailing slash names the same folder; the watcher's walk up the
+        // tree stops there only if the path is written as QDir writes it.
+        qunsetenv("FLATPAK_ID");
+        qputenv("XDG_CONFIG_HOME", "/private/config/");
+        qputenv("XDG_STATE_HOME", "/private//state/");
+        QCOMPARE(Environment::current().configHome, "/private/config");
+        QCOMPARE(Environment::current().stateHome, "/private/state");
     }
 
     void desktopDetection()

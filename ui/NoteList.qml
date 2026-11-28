@@ -46,13 +46,11 @@ Item {
   property string searchStatus: ""
   // The binder's tabs, as the host builds them: { key, name, color, logo,
   // count }. The strip in the title bar renders them; this panel reads only
-  // the open one — its colour for the page wash, its name for the search
-  // panel's label.
+  // the open one: its count and its name.
   property var sections: []
   property string activeKey: ""
   property real headerHeight: Style.space(45)
   property real headerContentHeight: headerHeight - Style.spacing.hairline
-  property color background: Colors.menu.background
   readonly property bool hasTree: root.model.some(function(row) { return row.kind === "tree" })
   readonly property int noteCount: {
     for (var i = 0; i < root.sections.length; i++) {
@@ -70,7 +68,6 @@ Item {
     }
     return ""
   }
-  readonly property color activeBase: root.accent
   property color foreground: Colors.menu.text
   property color accent: Colors.accent
   // The accent written as ink: the theme's text pulled toward its accent. It
@@ -355,8 +352,6 @@ Item {
         currentPath: root.currentPath
         notebook: root.activeName
         foreground: root.foreground
-        accent: root.accent
-        selectionAccent: root.activeBase
         selectedBackground: root.selectionFill
         selectedText: root.foreground
         fontFamily: root.fontFamily

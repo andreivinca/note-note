@@ -74,7 +74,15 @@ Item {
   // hides, so this is the ordinary way a hidden window ends a load.
   property alias loadFailed: session.loadFailed
   property alias dirty: session.dirty
-  readonly property string currentCrumb: root.revision >= 0 ? crumbOf(root.currentPath) : ""
+  // The open note's crumb, its tab, and that tab's search coverage, as the
+  // chrome shows them. A provider's model changes by its `updated()` signal,
+  // not by a property a binding could follow, so these are published where
+  // they change: every rebuild, a note opened (onCurrentPathChanged), a
+  // provider's searchChanged.
+  property string currentCrumb: ""
+  property string shownKey: ""
+  property string shownSearchStatus: ""
+  onCurrentPathChanged: root.currentCrumb = crumbOf(root.currentPath)
   property alias loadingPath: session.loadingPath
   // Shares the [menu] surface tokens, so a theme that styles the launcher
   // styles this too.
@@ -196,8 +204,9 @@ Item {
   // been reading all along.
   property var lastNotes: ({})       // section key -> the note last open there
   // True while the tab on screen is still owed its opening note: set at
-  // startup and on every switch, cleared as soon as it is given one or the
-  // user picks something themselves. It stays set while a provider is still
+  // startup and on every switch the user makes (setActiveSection), cleared
+  // as soon as it is given one or the user picks something themselves. It
+  // stays set while a provider is still
   // listing — OneNote answers a second or two after the window is up — so the
   // note is opened when its row arrives rather than lost to the race, and it
   // costs nothing left set for a note that never comes back.
@@ -235,16 +244,12 @@ Item {
   property int searchRequestSeq: 0
   property var searchRequests: ({})
   property var invalidSearchProviders: ({})
-  // Whether note bodies are searched at all. When false the providers are
-  // simply never asked — the decision is the host's alone, made by calling
-  // or not calling. True until a setting owns it.
-  readonly property bool searchContent: true
   // Is a content answer still owed? True from the keystroke on: the debounce
   // window counts — the ask is coming, just not sent yet — and then each
   // provider's searchWaiting entry until its reply lands. Derived, never set:
   // the search panel reads it to say "searching…" instead of a premature
   // "No match".
-  readonly property bool searchBusy: root.filterText.length >= 2 && root.searchContent && (contentSearchTimer.running || Object.keys(root.searchWaiting).length > 0)
+  readonly property bool searchBusy: root.filterText.length >= 2 && (contentSearchTimer.running || Object.keys(root.searchWaiting).length > 0)
   // The list's keyboard cursor. Usually it is the open note; Ctrl+up/down
   // stepping onto a section row (kind "tree") parks it there instead — the
   // note stays open in the editor, only the highlight travels. Any real
@@ -256,7 +261,9 @@ Item {
   // A name being asked for (`prompt`, `rename`): { message, icon,
   // placeholder, text, confirmText, run(name) }, the field opening on `text`.
   property var promptPending: null
-  property string missedSaveNotice: ""
+  // The writes that failed while nobody was looking, each said once on the
+  // next open(): distinct messages, oldest first.
+  property var missedSaveNotices: []
   // ── state ───────────────────────────────────────────────────────────
   // Asked for by anyone whose state moved — a provider through
   // persistRequested, the host itself — and written once per turn of the
@@ -269,7 +276,7 @@ Item {
   // close may finish and a settings change may commit. Bound to the state
   // it reads, so those follow the last write rather than poll for it. A
   // provider without `writeBusy` (an older external one) is waited on by
-  // its `busy`, which covers reads too (PROVIDERS.md).
+  // its `busy`, which covers reads too (docs/providers.md).
   readonly property bool writesSettled: !session.busy && !files.busy && !settingsStore.busy && !root.stateWriteDue
     && !root.providers.some(function(provider) {
       return provider.writeBusy === true || (provider.writeBusy === undefined && provider.busy === true)
@@ -297,10 +304,10 @@ Item {
     root.promptPending = null
     root.page = ""
     root.pauseQueues(false)
-    // A save that failed while nobody was looking is reported now, once.
-    if (root.missedSaveNotice) {
-      root.showStatus(root.missedSaveNotice)
-      root.missedSaveNotice = ""
+    // A write that failed while nobody was looking is reported now, once.
+    if (root.missedSaveNotices.length > 0) {
+      root.showStatus(root.missedSaveNotices.join(" · "))
+      root.missedSaveNotices = []
     }
     // A note whose load never landed — the window closed over it, or the
     // backend was busy — would otherwise sit blank and read-only until the
@@ -482,18 +489,9 @@ Item {
     Platform.copyText(text)
   }
 
+  // An account is its provider's, keyed by the provider's id (`owner`), and
+  // goes when the provider does (retireProvider).
   function createMicrosoftAccount(owner, scopes, clientId) {
-    // A provider recreated on a settings change asks for its account again
-    // the one its old instance left behind would otherwise stay in the list,
-    // costing a status process on every open for nobody.
-    root.accounts = root.accounts.filter(function(a) {
-      if (a.owner !== owner) {
-        return true
-      }
-
-      a.destroy()
-      return false
-    })
     var acc = accountComponent.createObject(root, {
       "owner": owner,
       "clientId": clientId || "",
@@ -610,7 +608,7 @@ Item {
     return worst
   }
 
-  // A note's path is its provider's id, a colon, and the rest (PROVIDERS.md).
+  // A note's path is its provider's id, a colon, and the rest (docs/providers.md).
   function providerOf(path) {
     return path ? providerById(path.substring(0, path.indexOf(":"))) : null
   }
@@ -632,7 +630,7 @@ Item {
 
   // A provider's entry in config.providers is the host's file, but its keys
   // are the provider's own settings: the ones it declares in `settings`,
-  // each a property whose initial value is the default (PROVIDERS.md).
+  // each a property whose initial value is the default (docs/providers.md).
   // Every declared setting the entry holds is assigned right after
   // creation, verbatim. `enabled` is never assigned (whether the instance
   // exists is what it means), and a key the provider does not declare is
@@ -703,8 +701,7 @@ Item {
     if (refusal) {
       console.warn("note-note: provider", id, refusal + ":", url)
       if (p) {
-        root.cancelQueuedFor(p)
-        p.destroy()
+        root.retireProvider(p)
       }
       return null
     }
@@ -716,6 +713,7 @@ Item {
     })
     if (p.searchChanged) {
       p.searchChanged.connect(function() {
+        root.shownSearchStatus = root.activeSearchStatus()
         root.invalidateContentSearch(p)
       })
     }
@@ -883,6 +881,17 @@ Item {
     })
     root.providers = root.providers.filter(function(p) {
       return p !== provider
+    })
+    // Its Microsoft account goes with it: left in the list, it would cost a
+    // status process on every open, and a rebuild on each of its updates,
+    // for nobody.
+    root.accounts = root.accounts.filter(function(a) {
+      if (a.owner !== provider.id) {
+        return true
+      }
+
+      a.destroy()
+      return false
     })
     var waiting = Object.assign({}, root.searchWaiting)
     delete waiting[provider.id]
@@ -1146,10 +1155,8 @@ Item {
     }
   }
 
-  // `persist: false` is for switches the user did not ask for (a search
-  // hopping to the tab that has hits): they are not worth a state-file write
-  // per keystroke, and not the tab to come back to next run.
-  function setActiveSection(key, persist) {
+  // The user opening a tab.
+  function setActiveSection(key) {
     if (session.locked) {
       return
     }
@@ -1164,10 +1171,7 @@ Item {
     if (key === activeKey()) {
       root.activeSection = key
       rebuildRows()
-      if (persist !== false) {
-        saveState()
-      }
-
+      saveState()
       return
     }
     // The tab being opened is owed the note it opens with — the one last
@@ -1179,9 +1183,22 @@ Item {
     // edits are flushed on the way out.
     selectPath("")
     showSection(key)
-    if (persist !== false) {
-      saveState()
+    saveState()
+  }
+
+  // A search moving to a tab that has hits: the search's doing, not the
+  // user's. The note is put away and the search shows one of the tab's own
+  // hits (searchLanding), so the tab is owed nothing; and the move is not
+  // worth a state-file write per keystroke. The tab stays on screen once
+  // the search ends, with the note it found, and is then the tab the next
+  // write records.
+  function hopToSection(key) {
+    if (session.locked) {
+      return
     }
+
+    selectPath("")
+    showSection(key)
   }
 
   // Puts a tab on screen, and only that: for a caller that brings its own
@@ -1231,7 +1248,7 @@ Item {
   }
 
   function invalidateContentSearch(provider) {
-    if (root.filterText.length < 2 || !root.searchContent || contentSearchTimer.running) {
+    if (root.filterText.length < 2 || contentSearchTimer.running) {
       return
     }
 
@@ -1247,7 +1264,7 @@ Item {
   function refreshCachedSearch() {
     var pending = root.invalidSearchProviders
     root.invalidSearchProviders = ({})
-    if (root.filterText.length < 2 || !root.searchContent || contentSearchTimer.running) {
+    if (root.filterText.length < 2 || contentSearchTimer.running) {
       return
     }
 
@@ -1274,7 +1291,7 @@ Item {
     // One character is not a content query: title matching already answers
     // it, and a body holding some letter is every body there is.
     var q = root.filterText
-    if (q.length < 2 || !root.searchContent) {
+    if (q.length < 2) {
       return
     }
 
@@ -1400,10 +1417,12 @@ Item {
     root.sourceName = sourceProv ? sourceProv.name : "Note Note"
     root.sourceLogo = sourceProv ? (sourceProv.logo || "") : ""
     root.sourceBase = sourceTab ? TabColors.baseFor(sourceTab.color || "", sourceTab.name || "") : "transparent"
+    root.shownKey = active
+    root.shownSearchStatus = activeSearchStatus()
+    root.currentCrumb = crumbOf(root.currentPath)
     // Only worth restoring when the list was actually rebuilt: a model that
     // never moved has kept its place already, and putting a remembered offset
-    // back over it is one more jump for nothing — which is why this was worst
-    // on a list scrolled down to a note in an open tree.
+    // back over it is one more jump for nothing.
     if (rowsChanged && keep > 0) {
       Qt.callLater(function() {
         list.setScrollOffset(keep)
@@ -1444,7 +1463,7 @@ Item {
 
   // A note is "in" its provider while a section shows its row — or holds it
   // in `notes`, the section's searchable whole: a folded tree hides the row
-  // without the note going anywhere (PROVIDERS.md).
+  // without the note going anywhere (docs/providers.md).
   function noteExists(path) {
     var found = false
     eachSection(function(prov, s, key) {
@@ -1530,8 +1549,7 @@ Item {
   // Where a search puts you, applied when the matches change — a keystroke,
   // or a provider's content answer arriving. Searching still spans every
   // tab: when the open one has nothing, move to the first that does, so a
-  // keystroke always lands on something — without persisting the hop as the
-  // user's chosen tab.
+  // keystroke always lands on something (hopToSection).
   function searchLanding() {
     if (!root.filterText) {
       return
@@ -1540,7 +1558,7 @@ Item {
     if (root.rows.length === 0) {
       for (var t = 0; t < root.tabs.length; t++) {
         if ((root.tabMatches[root.tabs[t].key] || 0) > 0) {
-          setActiveSection(root.tabs[t].key, false)
+          hopToSection(root.tabs[t].key)
           break
         }
       }
@@ -1777,18 +1795,20 @@ Item {
 
   // ── selection ───────────────────────────────────────────────────────
   // The user chose this note — a click, the keyboard, a note they just made,
-  // or the tab being given the one it was owed. That settles what the tab
-  // opens with next time and ends what it is owed; before selectPath's early
-  // return, because re-picking the note already open is still a choice.
+  // or the tab being given the one it was owed. Once it is the open note,
+  // that settles what the tab opens with next time and ends what it is
+  // owed: re-picking the note already open is still a choice, and a note
+  // the session refused (held still by an operation, its notebook gone) was
+  // never opened, so it is not chosen either.
   // Everything else that puts a note on screen — a search landing on its
   // first hit, the neighbour picked after a delete, a tab switch putting the
   // note away — is selectPath alone: shown, not chosen.
   function choosePath(path) {
-    if (path) {
-      root.defaultOwed = false
-      root.rememberOpened(path)
-    }
     selectPath(path)
+    if (path && root.currentPath === session.resolvedPath(path)) {
+      root.defaultOwed = false
+      root.rememberOpened(root.currentPath)
+    }
   }
 
   function selectPath(path) {
@@ -1965,7 +1985,6 @@ Item {
     }
 
     root.deletePath = target
-    deleteConfirm.selectedIndex = 1
     root.deleteConfirmOpen = true
   }
 
@@ -2244,18 +2263,30 @@ Item {
     return session.saveInFlight(path)
   }
 
-  // Said now if anyone is looking, on the next open() otherwise.
+  // A write's failure: said now if anyone is looking, on the next open()
+  // otherwise.
   function reportSave(message) {
     if (root.opened) {
       showStatus(message)
-    } else {
-      root.missedSaveNotice = message
+    } else if (root.missedSaveNotices.indexOf(message) < 0) {
+      root.missedSaveNotices = root.missedSaveNotices.concat([message])
     }
   }
 
+  // The session's word on the note on screen is for whoever is looking;
+  // the outcome of a save or a delete is a write's (NoteSession.report).
+  function reportSession(message, kind) {
+    if (kind === "save") {
+      reportSave(message)
+    } else {
+      showStatus(message)
+    }
+  }
+
+  // Nothing is written until the state file has been read (stateReady): a
+  // write before then would replace what it holds with the defaults.
   function saveState() {
-    root.providerState = providerSnapshot()
-    if (root.stateWriteDue) {
+    if (!root.stateReady || root.stateWriteDue) {
       return
     }
 
@@ -2263,9 +2294,10 @@ Item {
     Qt.callLater(root.writeState)
   }
 
-  // Kept live, not only on disk: a provider recreated on a settings change
-  // (ProviderLifecycle) is restored from providerState, which would otherwise
-  // still hold the startup snapshot — and lose the fold state made since.
+  // Every provider's state as it is now: what the state file writes, and
+  // what a settings change takes (ProviderLifecycle.commit) before it
+  // recreates a provider from providerState, so the fold state made since
+  // startup goes with it.
   function providerSnapshot() {
     var ps = {}
     for (var i = 0; i < root.providers.length; i++) {
@@ -2276,7 +2308,11 @@ Item {
 
   function writeState() {
     root.stateWriteDue = false
-    root.providerState = providerSnapshot()
+    // Until the providers are loaded, their state is the state as read: a
+    // snapshot of none would forget every one of them.
+    if (root.providersLoaded) {
+      root.providerState = providerSnapshot()
+    }
     // version 5: the order the tabs were dragged into, where 4 added what
     // each tab opens with, 3 the open tab itself and 2 kept two lists of
     // folded sections. An older file simply lacks the newer fields: without
@@ -2602,7 +2638,7 @@ Item {
     editor: editor
     providerFor: root.providerOf
     versionFor: root.versionOf
-    report: root.reportSave
+    report: root.reportSession
   }
 
   // ── content: lives in the overlay card or the detached window ───────
@@ -2643,14 +2679,13 @@ Item {
         filterText: root.filterText
         sections: root.tabs
         matchCounts: root.tabMatches
-        activeKey: root.revision < 0 ? "" : root.activeKey()
+        activeKey: root.shownKey
         detached: root.detached
         supportsOverlay: root.supportsOverlay
         pageOpen: root.pageOpen
         providers: root.providerSwitches
         providersSwitchable: root.providersSwitchable
         cornerRadius: root.chromeRadius
-        background: root.background
         foreground: root.foreground
         accent: root.accent
         fontFamily: root.interfaceFont
@@ -2702,12 +2737,11 @@ Item {
           treeCursor: root.treeCursor
           filtering: root.filterText.length > 0
           searchBusy: root.searchBusy
-          searchStatus: root.revision >= 0 ? root.activeSearchStatus() : ""
+          searchStatus: root.shownSearchStatus
           sections: root.tabs
-          activeKey: root.revision < 0 ? "" : root.activeKey()
+          activeKey: root.shownKey
           headerHeight: editor.toolbarHeight
           headerContentHeight: editor.toolbarRowHeight
-          background: root.background
           foreground: Colors.token("sidebar.foreground")
           accent: root.accent
           fontFamily: root.interfaceFont

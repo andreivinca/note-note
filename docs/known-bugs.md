@@ -97,3 +97,36 @@ region. The grab has a transparent background, so compare alpha, not RGB.
   marking the document dirty from position 0. It costs a full scene-graph
   rebuild per keystroke and hides the bug rather than fixing it, so we are
   waiting for Qt instead.
+
+---
+
+## Text typed at the top of a newly opened note takes the previous note's format
+
+**Status:** open, upstream (Qt). Seen on Qt 6.12.1, with a bare `TextEdit`.
+
+**What the user sees.** Edit a heading in one note, open another note (or
+make a new, empty one) and type before moving the caret: the new text comes
+out in the heading's size and weight. The reader takes sized text for a
+heading (qthtml/reader.py, `heading_level`), so the note saves that line as
+a heading.
+
+**Why.** Assigning `TextEdit.text` keeps the character format the caret had
+in the document before: Qt's text control applies it to the new document's
+cursor. Only a real caret move clears it — `cursorPosition` set to where the
+caret already is, or `select(0, 0)`, do not — and in an empty note the caret
+has nowhere to move. The block format is not carried; the character format
+is.
+
+**How to reproduce.** Offscreen, with a bare `TextEdit` (`textFormat:
+TextEdit.RichText`): set `<h2><span style="font-size:x-large;
+font-weight:700;">Title</span></h2>`, put the caret at its end, type a
+key, set `text` to `""` (or to `<p>x</p>`), type a key at position 0, and
+read `getFormattedText`: the new character is in a `font-size:x-large;
+font-weight:700` span.
+
+**What would fix it.** Upstream: a new document should start with its own
+first block's character format at the caret. In Note Note, the editor would
+need to reset its text control's cursor after a new note goes in, which
+neither the QML `TextEdit` nor the native inspector (which holds only the
+document, not the control) can do today; moving the caret away and back, or
+typing and deleting a character, would hide it rather than fix it.

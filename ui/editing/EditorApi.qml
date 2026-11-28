@@ -29,7 +29,7 @@ QtObject {
   readonly property string highlightInk: host.highlightInk
   readonly property string codeChipColour: host.codeChipColour
   readonly property string linkColour: host.linkColour
-  readonly property string nbsp4: "\u00a0\u00a0\u00a0\u00a0"
+  readonly property string nbsp4: Dialect.INDENT_TEXT
 
   readonly property bool canColorText: host.canColorText
   readonly property bool canStyleLists: host.canStyleLists
@@ -55,9 +55,6 @@ QtObject {
     host.atomic(function() {
       changed = host.setTextColor(range.from, range.to, color)
     })
-    if (changed) {
-      host.edited()
-    }
     return changed
   }
 
@@ -105,12 +102,8 @@ QtObject {
     return host.blockInfoAt(position)
   }
 
-  function selectBlock(block) {
-    host.selectBlock(block)
-  }
-
-  function blockEndLine(lines, line) {
-    return host.blockEndLine(lines, line)
+  function blockEndLine(map, line) {
+    return host.blockEndLine(map, line)
   }
 
   function lastBlockThrough(map, line) {
@@ -192,7 +185,33 @@ QtObject {
     if (keepSelection) {
       textArea.select(range.from, range.to)
     }
-    host.edited()
+  }
+
+  // `wrap` around each paragraph's part of the selection: an inline element
+  // cannot hold paragraphs, so a style made with one — the highlight's
+  // background, which a paragraph does not take from a span around it —
+  // goes on each part. Undo takes all of them back together.
+  function wrapEachParagraph(wrap, keepSelection) {
+    if (!acceptsInline()) {
+      return
+    }
+    var range = selection()
+    var spans = QuoteBars.blockSpans(textArea.getText(0, textArea.length))
+    host.atomic(function() {
+      var i, from, to
+      for (i = spans.starts.length - 1; i >= 0; i--) {
+        from = Math.max(range.from, spans.starts[i])
+        to = Math.min(range.to, spans.ends[i])
+        if (from >= to) {
+          continue
+        }
+        textArea.insert(to, Dialect.documentHtml(wrap(inlineFragment(textArea.getFormattedText(from, to)))))
+        textArea.remove(from, to)
+      }
+    })
+    if (keepSelection) {
+      textArea.select(range.from, range.to)
+    }
   }
 
   function insertHtml(html) {
@@ -206,7 +225,25 @@ QtObject {
       }
       textArea.insert(range.from, Dialect.documentHtml(html))
     })
-    host.edited()
+  }
+
+  // A link over `text`, in the text's own formats: the label goes in the
+  // way typing puts it there, then that run is put back as its own fragment
+  // inside the anchor, so a link made in a heading or a bold run keeps that
+  // text's size and weight. Whatever link the run held gives way to this one.
+  function insertLink(text, url) {
+    if (!acceptsInline() || !text) {
+      return
+    }
+    var from = selection().from, to = from + text.length
+    host.atomic(function() {
+      textArea.cursorSelection.text = text
+      var fragment = inlineFragment(textArea.getFormattedText(from, to)).replace(/<\/?a\b[^>]*>/gi, "")
+      textArea.insert(to, Dialect.documentHtml('<a href="' + escapeHtml(url) + '" style="-qt-foreground:none;">'
+                                               + fragment + "</a>"))
+      textArea.remove(from, to)
+    })
+    textArea.cursorPosition = to
   }
 
   // TextSelection replaces literal text in the caret's character and block
@@ -223,7 +260,6 @@ QtObject {
       textArea.cursorSelection.text = text
       textArea.cursorPosition = from + text.length
     })
-    host.edited()
     return true
   }
 
@@ -506,7 +542,6 @@ QtObject {
     if (textArea.selectionStart !== textArea.selectionEnd) {
       f[kind] = !f[kind]
       textArea.cursorSelection.font = f
-      host.edited()
       return
     }
     if (!pending) {

@@ -54,6 +54,11 @@ EMPTY_CODE_LINE = "\u00a0"
 # disk as a paragraph holding this character, and shown as an empty one.
 BLANK_PARAGRAPH = "\u00a0"
 
+# Nor a paragraph indent: an indented paragraph starts with this per level,
+# the form the providers already translate into a real indent
+# (docs/decisions.md, "Indent on plain text is non-breaking spaces").
+INDENT_TEXT = BLANK_PARAGRAPH * 4
+
 # An image that is the very first thing in a list item is painted ~200px too
 # high by Qt's text engine (measured on 6.11; a paragraph is fine, and so is
 # the same item once anything precedes the image). One non-breaking space in
@@ -64,10 +69,10 @@ IMAGE_LEAD = "\u00a0"
 # names no width of its own gets this display width when it is larger. The cap
 # is display only and must never reach the note: a width the *author* chose
 # (the corner handle, `![x](y){width=N}` in a note) rides the same `width`
-# attribute, so the two are told apart by this number \u2014 `writer` applies the
+# attribute, so the two are told apart by this number — `writer` applies the
 # cap only to a large image with no stated width, and `reader` drops a width
 # that equals the cap on an image the cap would have applied to. The one
-# ambiguity \u2014 an author dragging a large image to exactly this width \u2014 reads
+# ambiguity — an author dragging a large image to exactly this width — reads
 # as the cap and stays out of the note, which displays identically here and
 # merely leaves the backend's own size unchanged.
 # Mirrored by `maxImageDisplay` in ui/NoteEditor.qml, which fits a fresh
@@ -131,6 +136,14 @@ TABLE_MARGIN_PX = 12
 # born outside `writer` (typing into an empty note or pasting from outside).
 LINE_HEIGHT_PCT = 130
 IMAGE_LINE_GAP_PX = 8
+
+
+# Characters Qt's document keeps for its own structure: U+FFFC stands for an
+# embedded object, U+FDD0 and U+FDD1 for a frame's edges (measured on 6.12:
+# text holding U+FFFC is shown, but Qt's HTML writer drops the run around
+# it, and it splits the block at the other two). A note holding one cannot
+# be written back as it is, which is how `writer` reports it.
+RESERVED_CHARACTERS = re.compile("[\ufffc\ufdd0\ufdd1]")
 
 
 # Qt's writer brackets its output with these; on the way back *in* they make

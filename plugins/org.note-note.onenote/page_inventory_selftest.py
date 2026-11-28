@@ -56,9 +56,8 @@ class ListingTests(unittest.TestCase):
     def test_hundreds_of_sections_publish_before_any_page_requests(self):
         sections = [section("s%d" % i) for i in range(400)]
         with patch.object(onenote.notebook_inventory, "discover", return_value=([], [], sections, [])), \
-                patch.object(onenote, "graph", side_effect=AssertionError("page request at startup")), \
-                patch.object(onenote, "http", side_effect=AssertionError("listing pool at startup")):
-            onenote.cmd_onenote_list(False, incremental=True)
+                patch.object(onenote, "graph", side_effect=AssertionError("page request at startup")):
+            onenote.cmd_onenote_list(False)
         answer = self.output.call_args.args[0]
         self.assertEqual(len(answer["sections"]), 400)
         self.assertEqual(len(answer["pendingSections"]), 400)
@@ -135,6 +134,22 @@ class ListingTests(unittest.TestCase):
         self.assertEqual(other["pendingSections"], ["s"])
         self.assertEqual({item["id"] for item in other["pages"]}, {"old", "visible"})
 
+    def test_a_200_that_is_not_a_listing_keeps_the_sections_pages(self):
+        # A body cut short reaches here as {"error": <the text>}, an empty
+        # one as {}: neither says the section has no pages.
+        for body in ({"error": '{"value":[{"id":"a","title":"On'}, {}, {"value": None}):
+            with self.subTest(body=body):
+                self.save(pages=[page("old")])
+                failed, _ = self.step((200, body))
+                self.assertEqual(failed["pages"], [page("old")])
+                self.assertTrue(failed.get("listingError"))
+                self.assertFalse(failed.get("sectionComplete"))
+                self.assertEqual(failed["pendingSections"], ["s"])
+                self.assertEqual([item["id"] for item in onenote.load_listing()["pages"]], ["old"])
+                listed = onenote.collect_section_pages(section("s"), lambda url: (200, body))
+                self.assertEqual(listed["pages"], [])
+                self.assertTrue(listed.get("error"))
+
     def test_unchanged_sections_do_not_cost_another_request(self):
         self.save(sectionPages={"s": {"modified": "1"}})
         _, graph = self.step((200, {"value": []}))
@@ -179,7 +194,7 @@ class ListingTests(unittest.TestCase):
         changed = dict(section("other"), modified="2")
         with patch.object(onenote.notebook_inventory, "discover",
                           return_value=([], [], [section("s"), changed], [])) as discover:
-            onenote.cmd_onenote_list(False, max_age=600, incremental=True)
+            onenote.cmd_onenote_list(False, max_age=600)
         discover.assert_called_once()
         self.assertEqual(self.output.call_args.args[0]["pendingSections"], ["other"])
         self.assertGreater(onenote.load_listing()["fetched"], discovered)
@@ -189,17 +204,10 @@ class ListingTests(unittest.TestCase):
         continuation = ROOT + "/sections/s/pages?$skip=100"
         self.step((200, {"value": [{"id": "first"}], "@odata.nextLink": continuation}))
         with patch.object(onenote.notebook_inventory, "discover", return_value=([], [], [section("s")], [])):
-            onenote.cmd_onenote_list(False, incremental=True)
+            onenote.cmd_onenote_list(False)
             self.assertEqual(onenote.load_listing()["sectionProgress"]["s"]["url"], continuation)
-            onenote.cmd_onenote_list(False, force=True, incremental=True)
+            onenote.cmd_onenote_list(False, force=True)
             self.assertEqual(onenote.load_listing()["sectionProgress"], {})
-
-    def test_invalid_pagination_never_reaches_the_network(self):
-        self.save(pages=[page("old")])
-        result, graph = self.step((200, {"value": [], "@odata.nextLink": "https://evil.test/pages"}))
-        self.assertIn("invalid", result["listingError"])
-        self.assertEqual(result["pages"], [page("old")])
-        self.assertEqual(graph.call_count, 1)
 
     def test_a_late_response_cannot_undo_a_page_creation(self):
         self.save()
@@ -246,7 +254,7 @@ class ListingTests(unittest.TestCase):
             return [], [], [section("s")], []
 
         with patch.object(onenote.notebook_inventory, "discover", side_effect=discover):
-            onenote.cmd_onenote_list(False, incremental=True)
+            onenote.cmd_onenote_list(False)
         result = self.output.call_args.args[0]
         self.assertTrue(result["deferred"])
         # The sections discovery found, then the one it could not say is gone.
@@ -274,12 +282,12 @@ class ListingTests(unittest.TestCase):
             return 200, {"value": []}
 
         with patch.object(onenote, "graph", side_effect=graph):
-            onenote.cmd_onenote_list(False, force=True, incremental=True)
+            onenote.cmd_onenote_list(False, force=True)
             first = self.output.call_args.args[0]
             self.assertTrue(first["deferred"])
             self.assertEqual(first["notebooks"][0]["id"], "book")
             self.assertFalse(first["inventoryComplete"])
-            onenote.cmd_onenote_list(False, incremental=True)
+            onenote.cmd_onenote_list(False)
         second = self.output.call_args.args[0]
         self.assertEqual(second["sections"][0]["id"], "s")
         self.assertEqual(second["pendingSections"], ["s"])
@@ -308,51 +316,15 @@ class ListingTests(unittest.TestCase):
                          "sections": [], "sectionGroups": []}
 
         with patch.object(onenote, "graph", side_effect=graph):
-            onenote.cmd_onenote_list(False, incremental=True)
+            onenote.cmd_onenote_list(False)
             self.assertTrue(self.output.call_args.args[0]["deferred"])
-            onenote.cmd_onenote_list(False, incremental=True)
+            onenote.cmd_onenote_list(False)
         result = self.output.call_args.args[0]
         self.assertEqual(result["notebooks"][0]["id"], notebook_id)
         self.assertEqual(result["notebooks"][0]["userRole"], "Reader")
         self.assertTrue(result["inventoryComplete"])
         self.assertEqual(sum(url.startswith("/shares/") for url in calls), 1)
         self.assertEqual(calls.count(onenote.notebook_inventory.RECENT_NOTEBOOKS), 1)
-
-    def test_full_listing_cannot_overwrite_a_concurrent_mutation(self):
-        self.save()
-
-        def http(*args, **kwargs):
-            with onenote.listing_lock():
-                cache = onenote.load_listing()
-                cache.update(pages=[page("created")], pageRevision="mutation", pageListSerial=1)
-                onenote.save_listing(cache)
-            return 200, {"value": []}
-
-        with patch.object(onenote.notebook_inventory, "discover", return_value=([], [], [section("s")], [])), \
-                patch.object(onenote, "access_token", return_value="test-token"), \
-                patch.object(onenote, "http", side_effect=http):
-            with self.assertRaises(onenote.msgraph.GraphError) as error:
-                onenote.cmd_onenote_list(False)
-        self.assertEqual(error.exception.kind, "transient")
-        self.assertEqual(onenote.load_listing()["pages"], [page("created")])
-
-    def test_full_listing_fetches_four_sections_at_once(self):
-        sections = [section("s%d" % i) for i in range(4)]
-        self.save(sections=sections)
-        simultaneous = threading.Barrier(4, timeout=5)
-
-        def http(method, url, **kwargs):
-            sid = next(value["id"] for value in sections if "/sections/" + value["id"] + "/" in url)
-            simultaneous.wait()
-            return 200, {"value": [{"id": sid + "-page"}]}
-
-        with patch.object(onenote.notebook_inventory, "discover", return_value=([], [], sections, [])), \
-                patch.object(onenote, "access_token", return_value="test-token"), \
-                patch.object(onenote, "http", side_effect=http) as requests:
-            onenote.cmd_onenote_list(False)
-        self.assertEqual(requests.call_count, 4)
-        self.assertEqual([item["id"] for item in onenote.load_listing()["pages"]],
-                         [value["id"] + "-page" for value in sections])
 
     def test_page_steps_overlap_network_reads_and_merge_their_results(self):
         sections = [section("s0"), section("s1")]
@@ -375,19 +347,14 @@ class ListingTests(unittest.TestCase):
         self.assertEqual([item["id"] for item in onenote.load_listing()["pages"]], ["s0-page", "s1-page"])
         self.assertEqual(onenote.load_listing()["pageListSerial"], 2)
 
-    def test_full_listing_rejects_pagination_cycles_and_foreign_urls(self):
+    def test_a_continuation_that_repeats_or_leaves_graph_is_refused(self):
         for continuation in ("https://evil.test/pages", onenote.section_pages_url("s")):
             with self.subTest(continuation=continuation):
                 self.save(pages=[page("old")])
-                response = {"value": [{"id": "new"}], "@odata.nextLink": continuation}
-                with patch.object(onenote.notebook_inventory, "discover", return_value=([], [], [section("s")], [])), \
-                        patch.object(onenote, "access_token", return_value="test-token"), \
-                        patch.object(onenote, "http", return_value=(200, response)) as http:
-                    onenote.cmd_onenote_list(False)
-                result = self.output.call_args.args[0]
-                self.assertEqual(http.call_count, 1)
-                self.assertEqual({item["id"] for item in result["pages"]}, {"old", "new"})
-                self.assertTrue(result["listingWarnings"])
+                result, graph = self.step((200, {"value": [{"id": "new"}], "@odata.nextLink": continuation}))
+                self.assertEqual(graph.call_count, 1)
+                self.assertIn("invalid page listing link", result["listingError"])
+                self.assertEqual(result["pages"], [page("old")])
                 self.assertFalse(result["inventoryComplete"])
 
     def test_a_repeated_tree_deferral_does_not_invalidate_page_requests(self):
@@ -400,35 +367,12 @@ class ListingTests(unittest.TestCase):
             raise onenote.ratelimit.Deferred(60)
 
         with patch.object(onenote, "graph", side_effect=graph):
-            onenote.cmd_onenote_list(False, incremental=True)
+            onenote.cmd_onenote_list(False)
             revision = onenote.load_listing()["pageRevision"]
             serial = onenote.load_listing()["pageListSerial"]
-            onenote.cmd_onenote_list(False, incremental=True)
+            onenote.cmd_onenote_list(False)
         self.assertEqual(onenote.load_listing()["pageRevision"], revision)
         self.assertEqual(onenote.load_listing()["pageListSerial"], serial)
-
-    def test_targeted_refresh_keeps_sections_outside_its_request_limit(self):
-        sections = [section("s%d" % i) for i in range(11)]
-        self.save(sections=sections, pages=[page("retained", "s10")])
-        with patch.object(onenote, "graph", return_value=(200, {"value": []})) as graph:
-            onenote.cmd_onenote_pages([value["id"] for value in sections])
-        self.assertEqual(graph.call_count, 10)
-        self.assertEqual(onenote.load_listing()["pages"], [page("retained", "s10")])
-        self.assertEqual(len(self.output.call_args.args[0]["sections"]), 10)
-
-    def test_targeted_refresh_cannot_overwrite_a_concurrent_mutation(self):
-        self.save()
-
-        def graph(*args, **kwargs):
-            cache = onenote.load_listing()
-            cache.update(pages=[page("created")], pageRevision="mutation", pageListSerial=1)
-            onenote.save_listing(cache)
-            return 200, {"value": []}
-
-        with patch.object(onenote, "graph", side_effect=graph):
-            with self.assertRaises(onenote.msgraph.GraphError):
-                onenote.cmd_onenote_pages(["s"])
-        self.assertEqual(onenote.load_listing()["pages"], [page("created")])
 
     def test_new_section_in_an_empty_notebook_retains_its_name(self):
         onenote.save_listing({"notebooks": [{"id": "book", "name": "Empty notebook"}],

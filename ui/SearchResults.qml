@@ -19,8 +19,6 @@ Item {
   property string currentPath: ""
   property string notebook: ""
   property color foreground: Colors.menu.text
-  property color accent: Colors.accent
-  property color selectionAccent: accent
   property color selectedBackground: Colors.menu.selectedBackground
   property color selectedText: Colors.menu.selectedText
   property string fontFamily: Style.font.menuFamily

@@ -137,3 +137,16 @@ bool TextEdits::isEmptyBlock(const QTextBlock &block)
 {
     return block.text().isEmpty() || block.text() == QString(NoteNoteDialect::BLANK_PARAGRAPH);
 }
+
+bool TextEdits::isHeading(const QTextBlock &block)
+{
+    if (block.blockFormat().headingLevel() > 0) {
+        return true;
+    }
+    for (QTextBlock::iterator it = block.begin(); !it.atEnd(); ++it) {
+        if (it.fragment().charFormat().hasProperty(QTextFormat::FontSizeAdjustment)) {
+            return true;
+        }
+    }
+    return false;
+}

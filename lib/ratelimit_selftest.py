@@ -159,6 +159,23 @@ def test_cooldown(directory, verbose):
     with ratelimit.slot(key, [(60, 100)], now=clock.now, sleep=clock.sleep):
         pass
     failures += check("expired cooldown cleared", read_state(key)["cooldownUntil"] == 0)
+    # No cooldown outlasts the longest the service can ask for, whatever a
+    # caller or the state file says.
+    key = fresh(directory, "cool-long")
+    ratelimit.report_throttle(key, 10 ** 12, now=clock.now)
+    failures += check("a reported cooldown is at most the longest",
+                      ratelimit.cooldown_remaining(key, now=clock.now) == ratelimit.MAX_COOLDOWN,
+                      "%r" % ratelimit.cooldown_remaining(key, now=clock.now))
+    for stored in ("1e300", "Infinity"):
+        key = fresh(directory, "cool-stored")
+        write(ratelimit.state_path(key), ('{"stamps": [], "holders": [], "cooldownUntil": %s}' % stored).encode())
+        try:
+            with ratelimit.slot(key, [(60, 100)], now=clock.now, sleep=clock.sleep):
+                waited = 0.0
+        except ratelimit.Throttled as t:
+            waited = t.retry_after
+        failures += check("a stored cooldown of %s waits at most the longest" % stored,
+                          waited <= ratelimit.MAX_COOLDOWN, "%r" % waited)
     print("cooldowns")
     print("  %d checks failed" % failures if failures else "  all green")
     return failures
@@ -220,6 +237,18 @@ def test_state_file_is_read_safely(directory, verbose):
             state = "still waiting after 2s"
         failures += check("a state file that is %s reads as no state, at once" % name, state == empty, "%r" % (state,))
         fresh(directory, key)
+    # The lock is opened beside the state file: a symlink there must not
+    # create or lock a file somewhere else.
+    key = fresh(directory, "linked-lock")
+    target = os.path.join(directory, "lock-target")
+    os.symlink(target, os.path.join(directory, ratelimit._safe(key) + ".lock"))
+    try:
+        with ratelimit._locked(key):
+            pass
+    except OSError:
+        pass
+    failures += check("a symlinked lock file is not followed", not os.path.exists(target))
+    fresh(directory, key)
     print("an unreadable state file fails open without waiting")
     print("  %d checks failed" % failures if failures else "  all green")
     return failures
@@ -358,6 +387,12 @@ def test_retry_after(verbose):
         ({"Retry-After": " 3.5 "}, 3.5),
         ({"Retry-After": "not a number"}, None),
         ({}, None),
+        # Not a wait at all: the header is read as missing.
+        ({"Retry-After": "inf"}, None),
+        ({"Retry-After": "1e400"}, None),
+        ({"Retry-After": "nan"}, None),
+        # Longer than any limit the service has: the longest cooldown.
+        ({"Retry-After": "99999999999"}, ratelimit.MAX_COOLDOWN),
     ]
     for headers, want in cases:
         got = ratelimit.retry_after_of(headers)
@@ -367,6 +402,9 @@ def test_retry_after(verbose):
     stamp = email.utils.formatdate(time.time() + 30, usegmt=True)
     got = ratelimit.retry_after_of({"Retry-After": stamp})
     failures += check("retry_after_of an HTTP date", got is not None and 25 < got < 35, "%r" % got)
+    far = "Fri, 31 Dec 9999 23:59:59 GMT"
+    got = ratelimit.retry_after_of({"Retry-After": far})
+    failures += check("retry_after_of a date years ahead", got == ratelimit.MAX_COOLDOWN, "%r" % got)
     print("retry_after_of")
     print("  %d checks failed" % failures if failures else "  all green")
     return failures

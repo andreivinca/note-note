@@ -27,12 +27,14 @@ Item {
   readonly property bool canDelete: true
   readonly property bool canReorder: false
   readonly property bool canCreateSection: true
-  readonly property var microsoftScopes: []
+  // What the conflict view calls the other copy of a note: the file, as
+  // another program left it (docs/providers.md, `conflict`).
+  readonly property string conflictSource: "File on disk"
 
   // A write here is a file on this disk rather than a request, so the note
   // can follow the typing closely: the pause is only long enough that a word
   // being typed is one write and not five (noteEdited / saveRequested,
-  // PROVIDERS.md).
+  // docs/providers.md).
   signal saveRequested(string path)
   function noteEdited(path) { saveSchedule.path = path; saveSchedule.restart() }
   Timer {
@@ -45,7 +47,7 @@ Item {
   property var host: null
   property var services: null
 
-  // This provider's settings (PROVIDERS.md): the host records their initial
+  // This provider's settings (docs/providers.md): the host records their initial
   // values as the defaults its config file shows, and assigns whatever the
   // entry in config.providers.local holds right after creating this provider.
   readonly property var settings: ["notebookTabs", "notesDir"]
@@ -71,9 +73,7 @@ Item {
   // cannot be trusted to be a plain file.
   readonly property string listScript: dir + "/list.py"
   readonly property string searchScript: dir + "/search.py"
-  // This provider's limits: a note bigger than this is listed but not loaded
-  // (it is almost certainly not a note), and the listing itself is capped.
-  readonly property int maxNoteBytes: 2 * 1024 * 1024
+  // The listing's own limit; a note's is the file format's (notefile.py).
   readonly property int maxListBytes: 4 * 1024 * 1024
 
   signal updated()
@@ -83,10 +83,13 @@ Item {
   signal viewRequested(string title, var component, var props)
   signal viewCleared()
   signal persistRequested()
+  // A save that merged another program's edits wrote more than the editor
+  // shows; the host reloads the note when it holds no newer edits.
+  signal noteChanged(string path)
   // A note's path is its file's, so renaming its notebook moves it.
   signal notePathChanged(string previous, string next, var view)
 
-  // notebooks: [{ key, name, dir }]; sectionFolders: [{ key, name }], every
+  // notebooks: [{ key, name }]; sectionFolders: [{ key, name }], every
   // folder inside a notebook, keyed by its path from the root ("Work/Plans"),
   // depth first; notes: [{ path, key, file, title, preview }], `key` the
   // notebook's or section's they are in.
@@ -111,7 +114,7 @@ Item {
     return actions.concat(root.footerActions)
   }
 
-  // Right-click menus (PROVIDERS.md, `menu`): a note's is the app's own
+  // Right-click menus (docs/providers.md, `menu`): a note's is the app's own
   // delete. A notebook's, in the folded shape, and a section's make a
   // section inside it, or rename or delete its folder (rowAction) — only
   // once the listing read it to its end, so the count the delete asks about
@@ -128,7 +131,6 @@ Item {
               confirm: "Delete the " + kind + " “" + folder.name + "” and its " + count + (count === 1 ? " note?" : " notes?") }]
   }
 
-  function dirOf(key) { return key ? root.notesRoot + "/" + key : root.notesRoot }
   function baseName(p) { return p.substring(p.lastIndexOf("/") + 1) }
   function fileOf(path) { return path.substring(root.id.length + 1) }
   function pathOf(file) { return root.id + ":" + file }
@@ -222,7 +224,7 @@ Item {
   }
 
   // Folded trees hide note rows, so a tab's count and its searchable list
-  // are given whole (`count` and `notes` in PROVIDERS.md).
+  // are given whole (`count` and `notes` in docs/providers.md).
   function searchable(notes) {
     return notes.map(function(n) {
       return { path: n.path, title: n.title, preview: n.preview, modified: Math.floor(Number(n.version || 0) / 1000000) }
@@ -360,7 +362,7 @@ Item {
     if (root.searchHandle) {
       root.searchHandle.cancel()
     }
-    root.searchHandle = runner.run({ command: ["python3", root.searchScript, root.notesRoot, query, String(root.maxNoteBytes)], raw: true }, function(result) {
+    root.searchHandle = runner.run({ command: ["python3", root.searchScript, root.notesRoot, query], raw: true }, function(result) {
       callback({ paths: (result.text || "").split("\n").filter(function(line) { return !!line }).map(root.pathOf) })
     })
   }
@@ -467,7 +469,7 @@ Item {
     // A folder right under the root is a notebook; one deeper, a section.
     var books = dirs.filter(function(k) {
       return k.indexOf("/") < 0 && (k !== "" || entries.some(function(e) { return e.key === "" }))
-    }).map(function(k) { return { key: k, name: k || "Notes", dir: dirOf(k) } })
+    }).map(function(k) { return { key: k, name: k || "Notes" } })
     books = applyOrder(books, function(b) { return b.key }, bookOrder)
     root.notebooks = books.filter(function(b) { return b.key === "" }).concat(books.filter(function(b) { return b.key !== "" }))
     root.sectionFolders = dirs.filter(function(k) { return k.indexOf("/") >= 0 }).map(function(k) {
@@ -499,6 +501,21 @@ Item {
   property int mutationRevision: 0
   property var deleting: ({})
 
+  // Each open note's editing baseline (docs/providers.md, `view`): the note
+  // as the editor last read or wrote it, under the token load() gives the
+  // host and the host gives back with every save. operations.py merges a
+  // save with whatever another program changed in the file since, against
+  // this baseline, so the save never writes over that change. By note path;
+  // a renamed folder takes its notes' along (renameFolder).
+  property var baselines: Object.create(null)     // path -> { view, title, body }
+  property int views: 0
+  // The pasted pictures a save copied into a note's `.assets/`, by the
+  // staged link the editor goes on showing until the note is next opened
+  // (images.py): later saves name the copy rather than read the staged
+  // file again, which the clipboard prunes. An opened note's document holds
+  // the copies' own links, so a load starts the note's list over.
+  property var placedImages: Object.create(null)  // path -> { stagedUrl: link }
+
   function load(path, cb) {
     var file = root.fileOf(path)
     var request = JSON.stringify({ action: "read", root: root.notesRoot, file: file })
@@ -507,10 +524,10 @@ Item {
         cb(result)
         return
       }
-      // Read-only, with operations.py's reason, when the note holds what
-      // the editor would not write back as it is.
-      cb({ title: result.title, body: result.body, editable: result.editable !== false,
-           reason: result.reason || "", version: result.version,
+      var view = "local-" + (++root.views)
+      root.baselines[path] = { view: view, title: result.title, body: result.body }
+      delete root.placedImages[path]
+      cb({ title: result.title, body: result.body, version: result.version, view: view,
            base: file.substring(0, file.lastIndexOf("/")) })
     })
   }
@@ -541,21 +558,39 @@ Item {
     })
   }
 
-  function save(path, title, body, cb) {
+  // The baseline goes with the request when it is sent, not when it is
+  // queued: a save queued behind another of the same note builds on what
+  // that one wrote.
+  function save(path, title, body, cb, options) {
     if (root.deleting[path]) {
       cb({ error: "the note is being deleted" })
       return
     }
-    mutate(path, { action: "save", file: fileOf(path), title: title, body: body }, function(result) {
+    var view = options ? options.view : null
+    mutate(path, function() {
+      var baseline = root.baselines[path]
+      return { action: "save", file: fileOf(path), title: title, body: body,
+               base: baseline && baseline.view === view ? { title: baseline.title, body: baseline.body } : null,
+               resolution: options ? options.resolution : undefined,
+               placed: root.placedImages[path] || {} }
+    }, function(result) {
+      root.baselines[path] = { view: view, title: result.accepted.title, body: result.accepted.body }
+      root.placedImages[path] = Object.assign({}, root.placedImages[path], result.placed)
       root.notes = root.notes.map(function(note) {
         if (note.path !== path) {
           return note
         }
-        return { key: note.key, file: note.file, path: path, title: title.trim(),
+        return { key: note.key, file: note.file, path: path, title: result.title,
                  preview: result.preview, size: result.bytes, version: result.version }
       })
       rebuild()
-    }, cb)
+    }, function(result) {
+      cb(result)
+      // After the answer, so the host no longer counts the save in flight.
+      if (!result.error && result.merged) {
+        root.noteChanged(path)
+      }
+    })
   }
 
   function create(target, cb) {
@@ -588,6 +623,8 @@ Item {
     }
     root.deleting[path] = true
     mutate(path, { action: "remove", file: note.file }, function(result) {
+      delete root.baselines[path]
+      delete root.placedImages[path]
       root.notes = root.notes.filter(function(n) { return n.path !== path })
       rebuild()
       persistOrder(note.key)
@@ -615,7 +652,7 @@ Item {
     }
     mutate("section:" + key, { action: "section", key: key }, function(result) {
       if (!root.notebooks.some(function(book) { return book.key === key })) {
-        root.notebooks = root.notebooks.concat([{ key: key, name: key, dir: root.dirOf(key) }])
+        root.notebooks = root.notebooks.concat([{ key: key, name: key }])
         persistNotebookOrder()
       }
       rebuild()
@@ -662,7 +699,9 @@ Item {
   }
 
   // Everything inside moves with the folder, each note reported at its new
-  // path; a folder keeps its parent, so only its own name changes.
+  // path, built from the folder's two places operations.py answers — spelled
+  // as the listing spells the notes' paths. A folder keeps its parent, so
+  // only its own name changes.
   function renameFolder(key, name, cb) {
     var leaf = root.notebookKey(name), parent = root.parentOf(key)
     var target = parent ? parent + "/" + leaf : leaf
@@ -683,12 +722,22 @@ Item {
         if (!root.within(note.key, key)) {
           return note
         }
-        var file = root.dirOf(target) + note.file.substring(root.dirOf(key).length)
+        var file = result.to + note.file.substring(result.from.length)
         moved.push({ previous: note.path, next: root.pathOf(file) })
         return Object.assign({}, note, { key: rekey(note.key), file: file, path: root.pathOf(file) })
       })
+      moved.forEach(function(move) {
+        if (root.baselines[move.previous]) {
+          root.baselines[move.next] = root.baselines[move.previous]
+          delete root.baselines[move.previous]
+        }
+        if (root.placedImages[move.previous]) {
+          root.placedImages[move.next] = root.placedImages[move.previous]
+          delete root.placedImages[move.previous]
+        }
+      })
       root.notebooks = root.notebooks.map(function(book) {
-        return book.key === key ? { key: target, name: leaf, dir: root.dirOf(target) } : book
+        return book.key === key ? { key: target, name: leaf } : book
       })
       root.sectionFolders = root.sectionFolders.map(function(folder) {
         return root.within(folder.key, key) ? { key: rekey(folder.key), name: folder.key === key ? leaf : folder.name } : folder
@@ -758,11 +807,10 @@ Item {
       callback({ error: "the notes changed — try reordering again" })
       return
     }
-    var file = dirOf(sectionKey) + "/.order"
-    mutate("order:" + file, function() {
+    mutate("order:" + sectionKey, function() {
       var names = reorderNotes(sectionKey, paths).filter(function(note) { return note.key === sectionKey })
         .map(function(note) { return baseName(note.file) })
-      return { action: "order", file: file, text: names.join("\n") + "\n" }
+      return { action: "order", key: sectionKey, text: names.join("\n") + "\n" }
     }, function(result) {
       root.notes = reorderNotes(sectionKey, paths)
       rebuild()
@@ -798,10 +846,9 @@ Item {
       refuseOrderWrite()
       return
     }
-    var file = dirOf(key) + "/.order"
-    mutate("order:" + file, function() {
+    mutate("order:" + key, function() {
       var names = root.notes.filter(function(note) { return note.key === key }).map(function(note) { return baseName(note.file) })
-      return { action: "order", file: file, text: names.join("\n") + "\n" }
+      return { action: "order", key: key, text: names.join("\n") + "\n" }
     }, function(result) {})
   }
 
@@ -810,10 +857,9 @@ Item {
       refuseOrderWrite()
       return
     }
-    var file = root.notesRoot + "/.notebooks"
-    mutate("order:" + file, function() {
+    mutate("order:.notebooks", function() {
       var keys = root.notebooks.filter(function(book) { return !!book.key }).map(function(book) { return book.key })
-      return { action: "order", file: file, text: keys.join("\n") + "\n" }
+      return { action: "notebookOrder", text: keys.join("\n") + "\n" }
     }, function(result) {})
   }
 }

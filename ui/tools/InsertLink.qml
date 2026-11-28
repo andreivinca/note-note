@@ -34,8 +34,7 @@ Tool {
       return
     }
     submitPanel(function() {
-      tool.editor.insertHtml('<a href="' + tool.editor.escapeHtml(url) + '" style="-qt-foreground:none;">'
-                             + tool.editor.escapeHtml(text) + "</a>")
+      tool.editor.insertLink(text, url)
     })
   }
 

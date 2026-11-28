@@ -7,9 +7,11 @@
 
 var priorities = { plugin: 100, application: 200, user: 300 }
 
-var scopes = { application: ["workspace", "editor", "search", "page"],
+// A binding's context is a package's label, so the scopes are a map with no
+// prototype: "constructor" or "__proto__" is an unknown context like any other.
+var scopes = Object.assign(Object.create(null), { application: ["workspace", "editor", "search", "page"],
   notes: ["workspace", "editor", "search"], editor: ["editor"], search: ["search"],
-  page: ["page"], workspace: ["workspace"] }
+  page: ["page"], workspace: ["workspace"] })
 
 var maxOverrides = 512
 var maxKeys = 8

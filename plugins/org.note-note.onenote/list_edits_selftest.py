@@ -213,6 +213,15 @@ class ReadTests(unittest.TestCase):
                 written = onenote.onenote_md.markdown_to_onenote_html(body)
                 self.assertEqual(onenote.onenote_md.html_to_markdown(written)["body"], body)
 
+    def test_a_restarted_list_starts_where_the_page_shows_it(self):
+        # OneNote exports a list it restarted with the first item's value.
+        for markup in ('<ol><li value="2">Two</li><li>Three</li></ol>', '<ol start="2"><li>Two</li><li>Three</li></ol>',
+                       '<ol start="x"><li>One</li></ol>'):
+            with self.subTest(markup=markup):
+                node = onenote.onenote_patch.parse(markup).children[0]
+                shown = onenote.onenote_md.htmltables.list_start(node)
+                self.assertEqual([row.start for row in edits.rows(node)][:1], [shown])
+
     def test_existing_native_outline_keeps_its_original_appearance(self):
         state, source = fixture()
         objects = edits.ListPage(state).objects

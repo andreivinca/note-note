@@ -274,13 +274,14 @@ std::optional<TypedList> typedList(const QString &text)
 
 // The typed list a Space at `position` would start: the paragraph's text in
 // front of the caret asks for one, and nothing but an empty paragraph's
-// filler follows it. Code, rules and list items take the Space as text.
+// filler follows it. Code, rules, list items, headings and quotes take the
+// Space as text: a heading line and a quote line hold no list item.
 std::optional<TypedList> typedListAt(const QTextDocument *doc, int position)
 {
     const QTextBlock block = doc->findBlock(position);
     const QTextBlockFormat format = block.blockFormat();
     if (!block.isValid() || block.textList() || NoteNoteDialect::isCodeBlock(format)
-        || NoteNoteDialect::isRule(format)) {
+        || NoteNoteDialect::isRule(format) || NoteNoteDialect::isQuote(format) || TextEdits::isHeading(block)) {
         return std::nullopt;
     }
     const int offset = position - block.position();

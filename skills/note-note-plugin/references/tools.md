@@ -45,7 +45,7 @@ Tool {
   shortcutModifiers: Qt.ControlModifier | Qt.AltModifier
 
   function execute() {
-    editor.insertHtml(editor.escapeHtml(new Date().toLocaleDateString()))
+    editor.insertText(new Date().toLocaleDateString())
   }
 }
 ```
@@ -90,6 +90,7 @@ The most useful calls; everything is on `editor`.
 | `supports(capability)` | whether the note's provider can store it |
 | `selection()` | `{ from, to, text, html }` of the current selection |
 | `insertHtml(html)` | replaces the selection with HTML, one undo step; refused on a code line |
+| `insertText(text)` | replaces the selection with literal text in the caret's own formatting (heading, bold, code line), one undo step |
 | `escapeHtml(text)` | makes text safe inside `insertHtml` |
 | `insertSnippet(markdown)` | inserts Markdown after the current block |
 | `insertTable(markdown)` | inserts a Markdown table, inside the current cell when there is one |

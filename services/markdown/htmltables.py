@@ -45,9 +45,40 @@ def parse_lists(source):
     return _blocks(nodes)
 
 
+# What an HTML table or list holds besides its cells and items: its own
+# structure, and white space between tags. Anything else is content the
+# reading below has no place for, so it is refused rather than dropped, and
+# the block stays the HTML it is (parse._html_block).
+TABLE_PARTS = {"tr", "thead", "tbody", "tfoot", "colgroup", "col"}
+SECTION_PARTS = {"tr"}
+ROW_PARTS = {"td", "th"}
+LIST_PARTS = {"li", "ul", "ol"}
+
+
+def _only(node, parts):
+    for child in node.children:
+        if child.tag is None:
+            if (child.text or "").strip():
+                raise ValueError("Text outside the cells or items of an HTML table or list")
+        elif child.tag not in parts:
+            raise ValueError("Unsupported content in an HTML table or list: " + str(child.tag))
+
+
+def _check_list(node):
+    _only(node, LIST_PARTS)
+    for child in node.children:
+        if child.tag in {"ul", "ol"}:
+            _check_list(child)
+
+
 def _table(node):
+    _only(node, TABLE_PARTS)
+    for section in node.children:
+        if section.tag in {"thead", "tbody", "tfoot"}:
+            _only(section, SECTION_PARTS)
     records = []
     for row in rows(node):
+        _only(row, ROW_PARTS)
         cells = []
         for cell in row.children:
             if cell.tag not in {"td", "th"}:
@@ -138,6 +169,7 @@ def _blocks(nodes):
             else:
                 out.append({"type": "paragraph", "children": _inline(node.children)})
         elif tag in {"ul", "ol"}:
+            _check_list(node)
             out.extend(lists(node, _item))
         elif tag == "blockquote":
             out.append({"type": "block_quote", "children": _blocks(node.children)})

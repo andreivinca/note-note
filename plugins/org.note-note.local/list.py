@@ -20,6 +20,9 @@ A notebook that could not be read is reported the same way, per notebook,
 rather than listed as empty. A stream with no last line is a listing that
 died, and is not a list at all.
 
+Every path is under the root resolved (os.path.realpath), the one spelling
+operations.py checks a path against and answers with.
+
 A field holds no tab or newline of its own: a backslash, a tab and a
 newline in a name or a title travel as `\\`, `\t` and `\n`, and Provider.qml
 reads them back (loadList), so a name is listed exactly as the file system
@@ -191,9 +194,13 @@ def ensure_notebook(root):
 
 
 def main():
-    root, budget = sys.argv[1], int(sys.argv[2])
+    budget = int(sys.argv[2])
     deadline = time.monotonic() + DEADLINE
-    ensure_notebook(root)
+    ensure_notebook(sys.argv[1])
+    # Paths are listed under the root as operations.py resolves it, so a
+    # notes folder reached through a symlink, or named with a trailing
+    # slash, lists the very paths its notes are read and written at.
+    root = os.path.realpath(sys.argv[1])
     out = sys.stdout.buffer
 
     left = budget - END_BYTES

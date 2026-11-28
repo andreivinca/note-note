@@ -24,6 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from qthtml import convert, dialect, to_html, to_markdown, unkept  # noqa: E402
+from qthtml.writer import RESERVED  # noqa: E402
 from parse import parse  # noqa: E402
 
 # Each case is a note as it would sit on disk. The awkward ones are here
@@ -235,6 +236,36 @@ CASES = {
     "image with a remote url": "![shot](https://graph.microsoft.com/v1.0/me/onenote/resources/abc/$value)\n",
     "image opening a list item": "- item\n- ![pic](file:///tmp/note-note-test.png) after\n- last\n",
     "linked image opening a list item": "- item\n- [![pic](file:///tmp/note-note-test.png)](https://example.com) after\n- last\n",
+    # A list item's text that starts like a block, escaped exactly as a
+    # paragraph's is: unescaped, the save could not keep the note's text.
+    "item opening like a heading": "- \\# of guests: 5\n",
+    "item opening like a bullet": "- \\- cons\n- \\+ pros\n",
+    "item opening like a number": "- 1\\. first\n",
+    "item opening like a rule": "- \\---\n",
+    "item opening like a checkbox": "- \\[ ] not a task\n- [ ] [x] stays text\n",
+    "item line after a break opening like a heading": "- a  \n  \\# b\n",
+    # A list that cannot break into the item's text above it: an empty first
+    # sub-bullet read as a setext underline, turning the item into a heading.
+    "empty first sub-bullet": "- Shopping\n\n  - \n",
+    "empty sub-bullet above another": "- a\n\n  - \n  - b\n",
+    "sublist counting from two": "- a\n\n  2. b\n",
+    "sublist counting from one": "- a\n  1. b\n",
+    "a lone plus": "\\+\n",
+    "heading ending in a hash": "## Notes on C \\#\n",
+    "heading that is a hash": "## \\#\n",
+    # Escaped only where the parser would read structure.
+    "decimal at line start": "3.5 hours\n\n2026.11.28 meeting\n\n192.168.1.1 router\n",
+    "tags at line start": "#tag one\n\n#1 priority\n",
+    "dash after an indent": "\u00a0\u00a0\u00a0\u00a0- b\n",
+    "highlighted dash": "==-==\n",
+    # Every space is the note's: none collapses, none turns into another.
+    "white space kept": "\u65e5\u672c\u3000\u8a9e Bonjour\u202f! a\tb  c `x  y`\n\n- i  j\n\n## h  i\n\n| p  q |\n|---|\n| r\ts |\n",
+    # An empty line inside a block, and an indent after a break.
+    "empty line in a paragraph": "line one  \n\\\nline three\n",
+    "empty line in an item": "- a  \n  \\\n  b\n",
+    "empty line in a quote": "> a  \n> \\\n> b\n",
+    "indent on both lines": "\u00a0\u00a0\u00a0\u00a0a  \n\u00a0\u00a0\u00a0\u00a0b\n",
+    "colour around code holding its closing tag": '<span style="color:#ff0000;">a `</span>` b</span>\n',
     "long note": (
         "# Shopping\n\nBuy these **today**:\n\n- [ ] milk\n- [x] eggs\n- [ ] bread\n\n"
         "> remember the ==coupon==\n\n| item | qty |\n|---|---|\n| apples | 3 |\n\n"
@@ -280,6 +311,18 @@ UNKEPT = [
      ["a list item opening with a table"], "<table"),
     ("several at once", "<!-- a -->\n\n> # H\n\n> outer\n>\n> > inner\n\n<!-- b -->\n",
      ["HTML", "a quoted heading", "a nested quote"], "inner"),
+    # Qt's document keeps these for itself: its writer drops the run around
+    # U+FFFC and splits the block at the other two (dialect).
+    ("object placeholder", "first\n\na\ufffcb\n\nlast\n", [RESERVED], "a\ufffcb"),
+    ("object placeholder in an item", "- t\ufffcwo\n", [RESERVED], "t\ufffcwo"),
+    ("object placeholder in code", "`x\ufffc`\n", [RESERVED], "x\ufffc"),
+    ("frame separators", "a\ufdd0b\ufdd1c\n", [RESERVED], "a\ufdd0b"),
+    # Content outside a table's cells or a list's items has no place in
+    # either: the block stays the HTML it is rather than lose it.
+    ("table caption", "Report\n\n<table>\n<caption>Sales 2026</caption>\n<tr><td>5</td></tr>\n</table>\n",
+     ["HTML"], "Sales 2026"),
+    ("text loose in a list", "<ul>\nShopping for Friday:\n<li>milk</li>\n</ul>\n", ["HTML"], "Shopping for Friday"),
+    ("text loose in a sublist", "<ul><li>a</li><ul>loose<li>b</li></ul></ul>\n", ["HTML"], "loose"),
 ]
 
 # Two paths run here, because the app has two:
@@ -471,7 +514,8 @@ def check_command_line(verbose):
 
     Markdown.qml parses stdout and treats anything that does not parse as a
     failed conversion, so the contract worth pinning is the shape of what
-    __main__.py writes — an empty note is `{"html": ""}`, never nothing — and
+    __main__.py writes — an empty note is `{"html": "", "reason": ""}`, never
+    nothing — and
     that a bad invocation writes nothing parseable at all.
     """
     main_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "__main__.py")
@@ -483,8 +527,12 @@ def check_command_line(verbose):
 
     failures = 0
     cases = [
-        ("to-html frames the note", ["to-html"], b"# x\n", {"html": to_html("# x\n")}),
-        ("to-html frames an empty note", ["to-html"], b"", {"html": ""}),
+        ("to-html frames the note", ["to-html"], b"# x\n", {"html": to_html("# x\n"), "reason": ""}),
+        ("to-html frames an empty note", ["to-html"], b"", {"html": "", "reason": ""}),
+        ("to-html says why a note opens read-only", ["to-html"], "a\ufffcb\n\n<div>x</div>\n".encode("utf-8"),
+         {"html": to_html("a\ufffcb\n\n<div>x</div>\n"),
+          "reason": "This note holds %s and HTML, which Note Note cannot write back, so it opened read-only"
+                    % RESERVED}),
         ("to-markdown answers with its map", ["to-markdown"], to_html("- a\n").encode("utf-8"),
          convert(to_html("- a\n"))),
         ("to-markdown reads a block as text", ["to-markdown", "--as-text", "0"],
@@ -528,6 +576,72 @@ def check_pasted_prose_indentation(verbose):
                 report(name, stage, expected, actual, verbose)
     print("pasted prose indentation (through Qt)")
     print("  %d/%d cases" % (len(documents) * 2 - failures, len(documents) * 2))
+    return failures
+
+
+# Documents as Qt holds them once the editor has been at them — text typed
+# into an item, a pasted page's <pre>, two Shift+Enters, an indent over two
+# lines — and the note each must save as. Each saves the same again after a
+# reopen: the note is rendered, run through Qt and read once more.
+#   (name, HTML handed to Qt, the note it saves as)
+QT_DOCUMENTS = [
+    ("item text like a heading", "<ul><li># of guests: 5</li></ul>", "- \\# of guests: 5\n"),
+    ("item text like a bullet", "<ul><li>- cons</li><li>+ pros</li></ul>", "- \\- cons\n- \\+ pros\n"),
+    ("item text like a number", "<ul><li>1. first</li></ul>", "- 1\\. first\n"),
+    ("item text like a checkbox", "<ul><li>[ ] not a task</li></ul>", "- \\[ ] not a task\n"),
+    ("a lone plus", "<p>+</p>", "\\+\n"),
+    ("heading ending in a hash",
+     '<h2><span style="font-size:x-large; font-weight:700;">Notes on C #</span></h2>', "## Notes on C \\#\n"),
+    ("empty first sub-bullet", "<ul><li>Shopping<ul><li>\u00a0</li></ul></li></ul>", "- Shopping\n\n  - \n"),
+    ("sublist counting from two", '<ul><li>a<ol start="2"><li>b</li></ol></li></ul>', "- a\n\n  2. b\n"),
+    ("decimal and tag", "<p>3.5 hours</p><p>#tag one</p>", "3.5 hours\n\n#tag one\n"),
+    ("two breaks in a paragraph", "<p>line one<br /><br />line three</p>", "line one  \n\\\nline three\n"),
+    ("two breaks in an item", "<ul><li>a<br /><br />b</li></ul>", "- a  \n  \\\n  b\n"),
+    ("a break ending a paragraph", "<p>a<br /></p><p>b</p>", "a\n\nb\n"),
+    ("indent over two lines", '<p style="margin-left:36px">a<br />b</p>',
+     "\u00a0\u00a0\u00a0\u00a0a  \n\u00a0\u00a0\u00a0\u00a0b\n"),
+    ("pasted code block", "<p>before</p><pre>def f():\n    return 1\n\nprint(f())</pre><p>after</p>",
+     "before\n\n```\ndef f():\n    return 1\n\nprint(f())\n```\n\nafter\n"),
+    ("pasted code in a cell", "<p>x</p><table><tr><td><pre>a\n  b</pre></td><td>y</td></tr></table>",
+     "x\n\n| `a` `  b` | y |\n|---|---|\n"),
+    ("pasted element ids", '<h2 id="intro">Intro</h2><p id="p1">para <span id="s1">span</span></p>',
+     "## Intro\n\npara span\n"),
+    ("a break inside a heading",
+     '<h2><span style="font-size:x-large; font-weight:700;">Title line<br />second line</span></h2>',
+     "## Title line second line\n"),
+    ("an exclamation mark before a link", '<p>see!<a href="https://example.org" style="-qt-foreground:none;">x</a>'
+     ' and !<a href="https://example.org/2" style="-qt-foreground:none;">y</a></p>',
+     "see\\![x](https://example.org) and \\![y](https://example.org/2)\n"),
+    ("an exclamation mark in text", "<p>Hey![note] wow!</p>", "Hey![note] wow!\n"),
+]
+
+
+def check_qt_documents(verbose):
+    """Each QT_DOCUMENTS document, as Qt exports it, saves as its note: the
+    blocks counted as Qt counts them, and the same note again after a
+    reopen."""
+    first = through_qt({name: html for name, html, _ in QT_DOCUMENTS})
+    failures, notes = 0, {}
+    for name, _, expected in QT_DOCUMENTS:
+        try:
+            result = convert(first[name]["saved"])
+        except ValueError as error:
+            result = {"note": "ValueError: %s" % error, "count": None}
+        notes[name] = result["note"]
+        if result["note"] != expected:
+            failures += 1
+            report(name, "qt document", expected, result["note"], verbose)
+        elif result["count"] != first[name]["blocks"]:
+            failures += 1
+            report(name, "qt document blocks", first[name]["blocks"], result["count"], verbose)
+    again = through_qt({name: to_html(note) for name, note in notes.items() if not note.startswith("ValueError")})
+    for name, result in again.items():
+        if to_markdown(result["saved"]) != notes[name]:
+            failures += 1
+            report(name, "qt document reopened", notes[name], to_markdown(result["saved"]), verbose)
+    total = len(QT_DOCUMENTS) * 2
+    print("documents as Qt holds them (through Qt, then reopened)")
+    print("  %d/%d cases" % (total - failures, total))
     return failures
 
 
@@ -654,6 +768,7 @@ def main():
     failures += check_as_text(args.verbose)
     failures += check_command_line(args.verbose)
     failures += check_pasted_prose_indentation(args.verbose)
+    failures += check_qt_documents(args.verbose)
     failures += check_unkept(args.verbose)
     failures += check_inline_boundaries(args.verbose)
 

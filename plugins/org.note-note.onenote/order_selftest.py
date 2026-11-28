@@ -515,21 +515,28 @@ class BoundaryTests(unittest.TestCase):
             stack.enter_context(patch.object(onenote, "files_read_granted", return_value=True))
             self.on_disk(stack, files)
             stack.enter_context(patch.object(onenote, "access_token", return_value="token"))
-            stack.enter_context(patch.object(onenote, "graph", return_value=(200, {"value": [
+            graph = stack.enter_context(patch.object(onenote, "graph", return_value=(200, {"value": [
                 {"id": BOOK, "displayName": "Test", "sections": graph_sections, "sectionGroups": []}]})))
-            http = stack.enter_context(patch.object(onenote, "http", return_value=(200, {"value": [
-                {"id": "z", "title": "Z first"}, {"id": "a", "title": "A second"}]})))
             arrange = stack.enter_context(patch.object(order, "arrange", side_effect=RuntimeError("secret-url")))
             stack.enter_context(contextlib.redirect_stdout(printed))
             onenote.cmd_onenote_list(False)
-        reply = json.loads(printed.getvalue())
+            reply = json.loads(printed.getvalue())
+            graph.reset_mock()
+            graph.return_value = (200, {"value": [{"id": "z", "title": "Z first"}, {"id": "a", "title": "A second"}]})
+            payload = stack.enter_context(patch.object(onenote, "read_payload"))
+            for section in reply["pendingSections"]:
+                payload.return_value = {"sectionId": section, "interactive": True}
+                printed.seek(0)
+                printed.truncate()
+                onenote.cmd_list_step("-")
+            pages = json.loads(printed.getvalue())["pages"]
         arrange.assert_not_called()
         self.assertEqual(reply["sections"], source)
         self.assertEqual(reply["sectionRanks"], {})
         self.assertTrue(reply["sectionOrderPending"])
-        self.assertEqual(http.call_count, len(source))
-        self.assertTrue(all("$orderby=order" in call.args[1] for call in http.call_args_list))
-        self.assertEqual([page["id"] for page in reply["pages"]], ["z", "a"] * len(source))
+        self.assertEqual(graph.call_count, len(source))
+        self.assertTrue(all("$orderby=order" in call.args[1] for call in graph.call_args_list))
+        self.assertEqual([page["id"] for page in pages], ["z", "a"] * len(source))
         self.assertEqual(files[onenote.ONENOTE_CACHE]["sections"], source)
         self.assertNotIn("sectionOrders", files[onenote.ONENOTE_CACHE])
 

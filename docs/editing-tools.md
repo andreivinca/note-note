@@ -365,7 +365,7 @@ Tool {
   shortcutModifiers: Qt.ControlModifier | Qt.AltModifier
 
   function execute() {
-    editor.insertHtml(editor.escapeHtml(new Date().toLocaleDateString()))
+    editor.insertText(new Date().toLocaleDateString())
   }
 }
 ```
@@ -461,7 +461,7 @@ an action's content, rules and UI belong in its tool file.
 | `toggleFont(kind)` | Toggle a supported boolean font attribute, including pending formatting while typing. |
 | `acceptsInline()` | Whether the selection takes inline formatting or HTML: false on a code line, and for a selection crossing a code block's edge, which also reports why. |
 | `replaceInline(html, keepSelection)` | Replace selected formatting without breaking the containing list/paragraph; one undo step. Refused on a code line. |
-| `insertHtml(html)`, `escapeHtml(text)` | Replace the selection with HTML in one undo step, and escape literal text/attributes. `insertHtml` is refused on a code line. |
+| `insertHtml(html)`, `escapeHtml(text)` | Replace the selection with HTML in one undo step, and escape literal text/attributes. `insertHtml` is refused on a code line. The fragment brings its own character format, so text it puts in a heading is not heading text: literal text goes in with `insertText`. |
 | `insertText(text)` | Replace the selection with literal text, preserving the caret's formatting and pending font/color choices. Also works on code lines. |
 | `insertSnippet(markdown)` | Insert after the current block, or on an empty paragraph, with a landing paragraph when needed. |
 | `insertTable(markdown)` | Insert table content at the caret inside a cell, or as a normal snippet outside tables. |
@@ -476,7 +476,7 @@ an action's content, rules and UI belong in its tool file.
 | `transformTable(transform)` | Plain-table fallback when the native helper is absent. Callback arguments are `(rows, row, column)`; row 1 is the Markdown separator row. Return `false` to leave the document unchanged. |
 | `withMarkdown(callback, asText, paragraphs)` | Read Markdown lines and the line/block map, rejecting stale or failed conversions. `asText` optionally reads a code block as prose. `paragraphs` projects selected list items as paragraphs without changing the live document, for block restyling. |
 | `replaceDocument(markdown, caret, then)` | Render and replace the document in one undo step; optional `then` runs inside that transaction. |
-| `cursorPosition()`, `blockAt(position)`, `blockInfoAt(position)`, `caretLine(map)`, `lineAt(map, position)`, `blockEndLine(lines, line)`, `lastBlockThrough(map, line)`, `selectBlock(block)` | Position and block mapping, used by code-block insertion. |
+| `cursorPosition()`, `blockAt(position)`, `blockInfoAt(position)`, `caretLine(map)`, `lineAt(map, position)`, `blockEndLine(map, line)`, `lastBlockThrough(map, line)` | Position and block mapping: `map` is the one `withMarkdown` hands its edit, `line` a Markdown line in it. `blockEndLine` is the last line of the table or fenced code block holding `line`, or `line` itself. |
 | `capture()`, `current(context)` | Capture and validate the note, document revision and selection around delayed UI work. |
 | `selectionInCode()`, `typeInCode(from, to, text)` | Insert literal text using the code block's formatting. |
 | `focus()`, `report(message)` | Return focus to the document or report feedback in the status bar. |

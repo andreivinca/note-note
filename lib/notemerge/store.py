@@ -12,14 +12,21 @@ import time
 import uuid
 
 from provider_io import save_private
-from .merge import fingerprint, merge_note, snapshot
+import readfile
+from .merge import MAX_TEXT, MergeRefused, fingerprint, merge_note, snapshot
+
+# The most a journal this store wrote can hold: its snapshots — at most 13
+# views, a draft's five, three history entries of six and the expected one —
+# each at most MAX_TEXT bytes of title and of body, which JSON's escapes grow
+# at most sixfold. A file past this is not one this store wrote.
+MAX_JOURNAL = 40 * 2 * MAX_TEXT * 6
 
 
 class StaleRemote(Exception):
     """The backend returned a known version from before our last write."""
 
 
-class DraftOwnedByAnotherView(ValueError):
+class DraftOwnedByAnotherView(MergeRefused):
     """Resolve the pending draft before another editor starts a save."""
 
 
@@ -43,14 +50,20 @@ class MergeStore:
         self.lock = os.fdopen(fd, "a")
         fcntl.flock(self.lock, fcntl.LOCK_EX)
         try:
-            try:
-                with self.path.open(encoding="utf-8") as stream:
-                    self._state = json.load(stream)
-            except FileNotFoundError:
+            # Read the one bounded way (lib/readfile.py), under the lock: a
+            # symlink or a FIFO is refused without waiting on it.
+            journal = readfile.read_document(str(self.path), MAX_JOURNAL)
+            if journal.get("kind") == "missing":
                 self._state = {"version": 1, "views": {}, "draft": None, "history": [],
                               "expected": None, "stale": []}
-            if self._state.get("version") != 1 or not isinstance(self._state.get("views"), dict):
-                raise ValueError("unrecognized merge journal; recovery data was preserved")
+            elif journal.get("error"):
+                raise MergeRefused("the merge journal could not be read (%s); recovery data was preserved"
+                                   % journal["error"])
+            else:
+                self._state = json.loads(journal["text"])
+            if (not isinstance(self._state, dict) or self._state.get("version") != 1
+                    or not isinstance(self._state.get("views"), dict)):
+                raise MergeRefused("unrecognized merge journal; recovery data was preserved")
             return self
         except BaseException:
             self.lock.close()
@@ -112,7 +125,7 @@ class MergeStore:
     def stage(self, view, local):
         """Persist local intent, replacing only this view's own pending draft."""
         if view not in self._state["views"]:
-            raise ValueError("the original note version is unavailable; reopen the note before saving")
+            raise MergeRefused("the original note version is unavailable; reopen the note before saving")
         pending = self._state["draft"]
         if pending and pending["view"] != view:
             raise DraftOwnedByAnotherView("another editing view has unsaved changes; resolve its draft before saving")
@@ -157,6 +170,19 @@ class MergeStore:
         token = self._view(saved, protected=draft["view"])
         self._persist()
         return dict(saved, view=token)
+
+    def withdraw(self):
+        """Give up the intent still staged after a commit of some fields: the
+        backend refused the rest outright, and no retry would write it. The
+        note stays as last committed, and with no draft left the next read
+        builds on the backend's own copy."""
+        draft = self._state["draft"]
+        if not draft or self._state["expected"] is None:
+            raise ValueError("only intent left staged by a commit can be withdrawn")
+        self._state["draft"] = None
+        token = self._view(self._state["expected"], protected=draft["view"])
+        self._persist()
+        return dict(self.note(self._state["expected"]), view=token)
 
     def discard(self):
         """Called only after the provider confirms deletion of this note."""

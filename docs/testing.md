@@ -519,7 +519,7 @@ Each pins a bug that shipped, and was found by a review of the Python:
 - **`plugins/org.note-note.onenote/selftest.py`** — OneNote's writes through
   the library's transport (`msgraph.graph_raw`), and their gate for whether
   a failure may be run again. A
-  `kind: "transient"` re-runs the **whole job** three times, which is right
+  `kind: "transient"` runs the **whole job** up to three times, which is right
   for a page fetch or a body replace and wrong for anything that creates — a
   502 is the gateway losing the answer to a page Graph may already have made,
   and a re-run would leave the user with two or three. The creates, the

@@ -31,12 +31,14 @@ Window {
   Markdown.Markdown { id: converter }
   FontLoader { id: noteFont; source: "fonts/ia-writer-mono-s/iAWriterMonoS-Regular.ttf" }
   // The clipboard as the editor asks it (services/clipboard/Clipboard.qml):
-  // a text and an HTML flavour each case sets, never an image.
+  // a text and an HTML flavour each case sets, and a picture on offer beside
+  // them when a case says so, never taken.
   QtObject {
     id: clip
     property string html: ""
     property string text: ""
-    function hasImage(done) { done(false) }
+    property bool image: false
+    function hasImage(done) { done(clip.image, clip.text !== "") }
     function takeImage(done) { done(null) }
     function takeHtml(done) { done(clip.html) }
     function takeText(done) { done(clip.text) }
@@ -686,6 +688,7 @@ Window {
       editor.setCursorPosition(text.length)
       clip.html = data.html
       clip.text = data.text
+      clip.image = data.image === true
       editor.paste()
       keys.tryVerify(function() { return editor.plainText() !== text }, 3000)
       var markdown = read()
@@ -695,6 +698,7 @@ Window {
     } finally {
       editor.enabledTools = null
       editor.canImages = false
+      clip.image = false
     }
   }
 
@@ -1020,6 +1024,24 @@ Window {
     keys.mouseClick(body, x, y)
     require(test.openedLinks.length === 2, "a read-only link could not be opened")
     editor.readOnly = false
+
+    // Only a web or a mail link opens: any other scheme stays in the note,
+    // and the status line names it.
+    ;[["file:///etc/hostname", "file:"], ["smb://203.0.113.9/share/x", "smb:"], ["mailto:a@example.com", ""],
+      ["notes/other.md", "this one"]].forEach(function(link) {
+      load({ source: "Before [the report](" + link[0] + ") after\n" })
+      test.openedLinks = []
+      test.statusMessages = []
+      var at = body.positionToRectangle(9)
+      keys.mouseClick(body, at.x + 2, at.y + at.height / 2)
+      if (link[1]) {
+        require(test.openedLinks.length === 0, "a click opened " + link[0])
+        require(test.statusMessages.join("|").indexOf(link[1]) >= 0, "the status line did not say why " + link[0]
+                + " stayed shut: " + test.statusMessages.join("|"))
+      } else {
+        require(test.openedLinks.length === 1 && test.openedLinks[0] === link[0], "a click did not open " + link[0])
+      }
+    })
     load({ source: "No links here\n" })
     keys.wait(50)
     require(editor.hoveredLink === "", "changing notes kept the hovered URL: " + editor.hoveredLink)
@@ -1246,6 +1268,111 @@ Window {
     if (data.plainText) {
       load({ source: data.expected })
       require(editor.plainText().indexOf(data.plainText) >= 0, "reloading added characters to empty cells")
+    }
+  }
+
+  function toolEdits() {
+    load({ source: "word\n" })
+    selectText("word")
+    var edits = test.editSignals
+    require(editor.tool("bold"), "Bold was not executable")
+    require(test.editSignals > edits, "Bold did not report its edit")
+    load({ source: "word\n" })
+    editor.setCursorPosition(2)
+    var html = editor.documentHtml()
+    edits = test.editSignals
+    editor.tool("outdent")
+    keys.wait(50)
+    require(editor.documentHtml() === html, "outdenting a paragraph with no indent changed it")
+    require(test.editSignals === edits, "outdenting a paragraph with no indent reported an edit")
+  }
+
+  function highlightAcrossParagraphs() {
+    load({ source: "first para\n\nsecond para\n" })
+    selectText("para\u2029second")
+    var markdown = savedMarkdown()
+    require(editor.tool("highlight"), "Highlight was not executable")
+    require(savedMarkdown() === "first ==para==\n\n==second== para\n",
+            "the highlight did not reach both paragraphs: " + JSON.stringify(savedMarkdown()))
+    editor.undo()
+    require(savedMarkdown() === markdown, "one undo did not take the highlight off both paragraphs")
+  }
+
+  // Text put into a heading by a plain paste or the link tool is the
+  // heading's own text: the note saves the heading whole.
+  function headingInsertions() {
+    load({ source: "Intro\n\n## My Title\n" })
+    editor.setCursorPosition(editor.plainText().indexOf("Title"))
+    clip.html = ""
+    clip.text = "new "
+    var text = editor.plainText()
+    editor.pastePlain()
+    keys.tryVerify(function() { return editor.plainText() !== text }, 3000)
+    require(savedMarkdown() === "Intro\n\n## My new Title\n",
+            "a plain paste in a heading saved as " + JSON.stringify(savedMarkdown()))
+    load({ source: "Intro\n\n## My Title\n" })
+    selectText("Title")
+    var link = editor.tools.find("link")
+    editor.tool("link")
+    link.linkUrl = "https://example.org"
+    link.submit()
+    require(savedMarkdown() === "Intro\n\n## My [Title](https://example.org)\n",
+            "a link in a heading saved as " + JSON.stringify(savedMarkdown()))
+    editor.undo()
+    require(savedMarkdown() === "Intro\n\n## My Title\n", "one undo did not take the link back")
+  }
+
+  function headingShiftEnter() {
+    var saved = []
+    ;[Qt.NoModifier, Qt.ShiftModifier].forEach(function(modifier) {
+      load({ source: "Intro\n\n## My Title\n" })
+      editor.setCursorPosition(editor.plainText().indexOf("Title"))
+      keys.keyClick(Qt.Key_Return, modifier)
+      typeText("x")
+      saved.push(savedMarkdown())
+    })
+    require(saved[0] === "Intro\n\n## My\n\n## xTitle\n", "Enter in a heading saved as " + JSON.stringify(saved[0]))
+    require(saved[1] === saved[0], "Shift+Enter in a heading saved as " + JSON.stringify(saved[1]))
+    editor.undo()
+    editor.undo()
+    require(savedMarkdown() === "Intro\n\n## My Title\n", "undo did not take Shift+Enter back: " + JSON.stringify(savedMarkdown()))
+  }
+
+  function unkeptReason() {
+    var answers = []
+    editor.setNote("Placeholder", "first\n\na\ufffcb\n", function(ok, reason) { answers.push([ok, reason]) })
+    editor.setNote("Plain", "just text\n", function(ok, reason) { answers.push([ok, reason]) })
+    keys.tryVerify(function() { return answers.length === 1 }, 3000)
+    require(answers[0][0] && answers[0][1] === "", "an ordinary note was given a read-only reason: " + JSON.stringify(answers))
+    editor.setNote("Placeholder", "first\n\na\ufffcb\n", function(ok, reason) { answers.push([ok, reason]) })
+    keys.tryVerify(function() { return answers.length === 2 }, 3000)
+    require(answers[1][0] && answers[1][1].indexOf("reserved character") >= 0,
+            "a note holding U+FFFC was not given its read-only reason: " + JSON.stringify(answers[1]))
+  }
+
+  // A picture is a block of its own: pasted mid-line it splits the line,
+  // and it replaces what was selected.
+  function pictureLine() {
+    var picture = Platform.localPath(Qt.resolvedUrl("../preview.png"))
+    var source = "file://" + encodeURI(picture)
+    editor.canImages = true
+    try {
+      load({ source: "Some **bold** para\n" })
+      editor.setCursorPosition(editor.plainText().indexOf("bold") + 2)
+      editor.insertImage(picture)
+      require(savedMarkdown().indexOf("Some **bo**\n\n![](" + source + ")") === 0
+              && /\)[^\n]*\n\n\*\*ld\*\* para\n$/.test(savedMarkdown()),
+              "a picture pasted mid-line saved as " + JSON.stringify(savedMarkdown()))
+      load({ source: "first second para\n" })
+      selectText("second")
+      editor.insertImage(picture)
+      var saved = savedMarkdown()
+      require(saved.indexOf("second") < 0 && saved.indexOf("first \n") === 0 || saved.indexOf("first\n") === 0,
+              "a picture did not replace the selection: " + JSON.stringify(saved))
+      editor.undo()
+      require(savedMarkdown() === "first second para\n", "one undo did not take the picture back")
+    } finally {
+      editor.canImages = false
     }
   }
 
@@ -2540,6 +2667,25 @@ Window {
     keys.keyClick(Qt.Key_Return)
     typeText("1. ")
     require(editor.blockInfoAt(editor.cursorPosition()).kind === "code", "a prefix typed in code started a list")
+    // A heading line and a quote line hold no list item: the prefix is the
+    // heading's or the quote's text.
+    load({ source: "Intro\n\n## Title\n" })
+    editor.setCursorPosition(editor.plainText().length)
+    keys.keyClick(Qt.Key_Return)
+    editor.setHeading(2)
+    typeText("2. Goals")
+    require(savedMarkdown() === "Intro\n\n## Title\n\n## 2. Goals\n",
+            "a prefix typed on a heading started a list: " + JSON.stringify(savedMarkdown()))
+    load({ source: "> quoted\n" })
+    editor.setCursorPosition(editor.plainText().length)
+    keys.keyClick(Qt.Key_Return)
+    typeText("- item")
+    require(savedMarkdown() === "> quoted\n\n> \\- item\n",
+            "a prefix typed in a quote started a list: " + JSON.stringify(savedMarkdown()))
+    // A real caret move on plain text: a note opened next takes the caret's
+    // character and block formats otherwise (docs/known-bugs.md).
+    load({ source: "Text\n" })
+    editor.setCursorPosition(2)
   }
 
   // Backspace or undo right after the conversion leaves the prefix as typed;
@@ -3855,6 +4001,12 @@ Window {
       return { name: "modular " + data.id + " saves and undoes", run: function() { toolRoundTrip(data) } }
     }).concat([
       { name: "undoing a tool puts the caret back where the tool ran", run: toolUndoCaret },
+      { name: "a tool's change is reported as an edit, and a tool that changes nothing reports none", run: toolEdits },
+      { name: "Highlight over two paragraphs highlights both, in one undo step", run: highlightAcrossParagraphs },
+      { name: "a plain paste and a link inside a heading stay heading text", run: headingInsertions },
+      { name: "a pasted picture takes a line of its own, in place of the selection", run: pictureLine },
+      { name: "a note holding what the editor cannot write back says why as it opens", run: unkeptReason },
+      { name: "Shift+Enter in a heading starts the next line, as Enter does", run: headingShiftEnter },
       { name: "turning Bold off survives saving, undo, redo and reopening", run: unboldReload }
     ])
   }
@@ -4049,6 +4201,16 @@ Window {
       { name: "a picture pasted into a notebook without pictures goes in as plain text", tools: notionTools,
         html: "<p>see <img src=\"https://example.com/cat.png\" /> here</p>", text: "see here",
         expected: "parasee here\n", said: "cannot store pictures" },
+      { name: "a clipboard holding text beside a picture pastes the text", tools: notionTools, image: true,
+        html: "<p>cells</p>", text: "cells", expected: "paracells\n" },
+      { name: "a heading deeper than the notebook's tools goes in as plain text", tools: notionTools,
+        html: "<p>before</p><h4>Deep heading</h4>", text: "before\nDeep heading",
+        expected: "parabefore  \nDeep heading\n", said: "cannot store headings" },
+      { name: "a list marker the notebook cannot choose goes in as plain text", tools: notionTools,
+        html: "<ol type=\"a\"><li>first</li></ol>", text: "first",
+        expected: "parafirst\n", said: "cannot store custom list markers" },
+      { name: "a list in its default marker still pastes as a list", tools: notionTools,
+        html: "<ol><li>first</li></ol>", text: "first", expected: "para\n\n1. first\n" },
       { name: "a colour without a colour tool comes off a paste, the rest of its formatting stays",
         tools: notionTools, html: coloured, text: "plain red bold", expected: "paraplain red **bold**\n" },
       { name: "inline code pasted into a notebook without it goes in as plain text", tools: oneNoteTools,

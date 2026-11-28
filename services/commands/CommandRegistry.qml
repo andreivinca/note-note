@@ -40,16 +40,20 @@ Item {
   }
 
   // The first requirement the moment does not meet, in words, or nothing. A
-  // name this version does not know is not met: it fails closed.
+  // name this version does not know is not met: it fails closed. A name is a
+  // manifest's string, so only the maps' own entries answer for it — not
+  // what every object has, such as "constructor".
   function unmet(names) {
     var missing = names.find(function(name) {
-      return !registry.contextState[name]
+      return registry.contextState[name] !== true
     })
-    if (!missing) {
+    if (missing === undefined) {
       return ""
     }
-    return registry.requirements[missing]
-      || "This command needs \"" + missing + "\", which this version does not provide."
+    if (Object.prototype.hasOwnProperty.call(registry.requirements, missing)) {
+      return registry.requirements[missing]
+    }
+    return "This command needs \"" + missing + "\", which this version does not provide."
   }
 
   function unavailable(descriptor) {

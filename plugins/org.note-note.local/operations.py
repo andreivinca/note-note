@@ -1,4 +1,5 @@
-"""Confirmed local mutations. A save includes asset staging and atomic commit."""
+"""Confirmed local mutations. A save includes asset staging, a merge with
+whatever changed the file since the editor read it, and an atomic commit."""
 import json
 import os
 import shutil
@@ -7,29 +8,13 @@ import sys
 import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "lib"))
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "services", "markdown"))
 from fileio import MAX_PAYLOAD, write_atomic
 from images import stage
 import notefile
+from notemerge import merge_note
 from readfile import read_document
 
-MAX_NOTE_BYTES = 2 * 1024 * 1024
-
-
-def unkept(body):
-    """What in this note the editor would not write back as it is
-    (qthtml.writer.unkept). Imported here rather than above: every save
-    runs this script, and only a read needs the Markdown renderer."""
-    from qthtml import unkept as editor_unkept
-    return editor_unkept(body)
-
-
-def unkept_reason(lost):
-    """The load answer's reason for a note that opens read-only."""
-    if not lost:
-        return ""
-    named = lost[0] if len(lost) == 1 else ", ".join(lost[:-1]) + " and " + lost[-1]
-    return "This note holds %s, which Note Note cannot write back, so it opened read-only" % named
+MAX_NOTE_BYTES = notefile.MAX_NOTE_BYTES
 
 
 def inside(root, path):
@@ -78,6 +63,57 @@ def remove_folder(path):
     shutil.rmtree(path)
 
 
+def order_file(root, key):
+    """Where a folder keeps its note order: `.order` in it, the root's own
+    loose notes in the root's."""
+    return inside(root, os.path.join(folder(root, key) if key else root, ".order"))
+
+
+def saved_note(root, path, payload):
+    """Writes the editor's note over the file, merged with what changed in
+    the file since the editor's baseline (`base`: the note as this editor
+    last read or wrote it, Provider.qml's `baselines`).
+
+    A file still as the baseline has it takes the editor's note as it is.
+    One another program changed since is merged three ways
+    (lib/notemerge): edits apart from each other's are both kept, and
+    edits to the same lines are answered as the conflict the host reviews,
+    with nothing written. Without a baseline nothing tells the editor's
+    changes from someone else's, so nothing is written either."""
+    # Saving an existing note cannot recreate one deleted elsewhere.
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        raise ValueError("note is not a regular file")
+    base = payload.get("base")
+    if not isinstance(base, dict):
+        raise ValueError("the note's original version is unavailable; reopen the note before saving")
+    body, placed = stage(payload["body"], root, path, payload.get("placed") or {})
+    # A file that cannot be read now is not written over on a guess.
+    current = read_document(path, MAX_NOTE_BYTES)
+    if not current.get("ok"):
+        raise ValueError(current["error"])
+    title, stored, extra = notefile.split(current["text"])
+    local = {"title": notefile.one_line(payload["title"]), "body": body}
+    on_disk = {"title": title, "body": stored}
+    if on_disk == {"title": base.get("title"), "body": base.get("body")}:
+        note = local
+    else:
+        merged = merge_note(base, local, on_disk, payload.get("resolution"))
+        if merged["conflict"]:
+            return {"error": "This note was changed on disk. Review the conflicting changes.",
+                    "conflict": merged["conflict"]}
+        note = merged["note"]
+    # Front-matter lines the app does not own go back where they were.
+    text = notefile.serialize(note["title"], note["body"], extra)
+    if len(text.encode("utf-8")) > MAX_NOTE_BYTES:
+        raise ValueError("note exceeds the 2 MB limit")
+    version = write_atomic(path, text)
+    # `accepted` is the editor's own note, its next baseline: the next save
+    # holds only its changes on top of it, whatever the merge added.
+    return {"ok": True, "accepted": local, "merged": note != local, "placed": placed,
+            "title": note["title"], "preview": notefile.preview(note["body"]), "version": version,
+            "bytes": len(text.encode("utf-8"))}
+
+
 def execute(payload):
     root = os.path.realpath(payload["root"])
     action = payload["action"]
@@ -97,10 +133,16 @@ def execute(payload):
         if os.path.lexists(target):
             raise ValueError("a notebook or section with that name already exists")
         os.rename(source, target)
-        return {"ok": True}
+        # The folder's place before and after, spelled as the listing
+        # spells its notes' paths, for the provider to move them by.
+        return {"ok": True, "from": source, "to": target}
     if action == "removeSection":
         remove_folder(folder(root, payload["key"]))
         return {"ok": True}
+    if action == "order":
+        return {"ok": True, "version": write_atomic(order_file(root, payload["key"]), payload["text"])}
+    if action == "notebookOrder":
+        return {"ok": True, "version": write_atomic(inside(root, os.path.join(root, ".notebooks")), payload["text"])}
     if action == "create":
         directory = os.path.join(root, payload.get("key", ""))
         path = inside(root, os.path.join(directory, "note-" + uuid.uuid4().hex + ".md"))
@@ -115,32 +157,15 @@ def execute(payload):
         if not document.get("ok"):
             return document
         title, body, _ = notefile.split(document["text"])
-        lost = unkept(body)
         return {"ok": True, "title": title, "body": body, "version": document["version"],
-                "bytes": document["bytes"], "editable": not lost, "reason": unkept_reason(lost)}
+                "bytes": document["bytes"]}
     if action == "remove":
         if not stat.S_ISREG(os.lstat(path).st_mode):
             raise ValueError("note is not a regular file")
         os.unlink(path)
         return {"ok": True}
     if action == "save":
-        # Saving an existing note cannot recreate one deleted elsewhere.
-        if not stat.S_ISREG(os.lstat(path).st_mode):
-            raise ValueError("note is not a regular file")
-        body = stage(payload["body"], root, path)
-        # Front-matter lines the app does not own go back where they were;
-        # a file that cannot be read now is not written over on a guess.
-        current = read_document(path, MAX_NOTE_BYTES)
-        if not current.get("ok"):
-            raise ValueError(current["error"])
-        text = notefile.serialize(payload["title"], body, notefile.split(current["text"])[2])
-        if len(text.encode("utf-8")) > MAX_NOTE_BYTES:
-            raise ValueError("note exceeds the 2 MB limit")
-        version = write_atomic(path, text)
-        return {"ok": True, "body": body, "preview": notefile.preview(body), "version": version,
-                "bytes": len(text.encode("utf-8"))}
-    if action == "order":
-        return {"ok": True, "version": write_atomic(path, payload["text"])}
+        return saved_note(root, path, payload)
     raise ValueError("unknown local operation")
 
 

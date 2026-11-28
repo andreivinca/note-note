@@ -6,7 +6,9 @@ import "../design/controls"
 // every form popup has (PopupForm), on a popup's surface, with Cancel beside
 // the action because the choice must be made on purpose. The workspace hands
 // it the keys (handleKey): Cancel is chosen first, the arrows and Tab move
-// the choice, Enter takes it and Escape cancels.
+// the choice, Enter takes it and Escape cancels. While it is open it is the
+// only thing that answers: every other key and every button and wheel over
+// the window stop at it, so nothing under the question can change.
 FocusScope {
   id: dialog
   property bool opened: false
@@ -40,7 +42,8 @@ FocusScope {
       }
       return true
     }
-    return false
+    // Any other key stops here too: nothing under the question answers it.
+    return true
   }
   onOpenedChanged: {
     if (opened) {
@@ -57,7 +60,11 @@ FocusScope {
     color: dialog.scrim
     MouseArea {
       anchors.fill: parent
+      acceptedButtons: Qt.AllButtons
       onClicked: dialog.canceled()
+      onWheel: function(wheel) {
+        wheel.accepted = true
+      }
     }
   }
 
@@ -74,6 +81,10 @@ FocusScope {
     // A click on the card is not a click outside it.
     MouseArea {
       anchors.fill: parent
+      acceptedButtons: Qt.AllButtons
+      onWheel: function(wheel) {
+        wheel.accepted = true
+      }
     }
 
     PopupForm {

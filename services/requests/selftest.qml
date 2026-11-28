@@ -144,7 +144,7 @@ Item {
     Scheduler.markRunning(s, a, 30000)
     harness.check("no retryAfter: then 40s", Scheduler.onResult(s, a, { kind: "throttled" }, 30000).at === 70000)
 
-    // A transient failure is the job's own, and gives up after three tries.
+    // A transient failure is the job's own, and the third try is delivered.
     s = Scheduler.makeState()
     a = Scheduler.enqueue(s, { key: "x" }).job
     b = Scheduler.enqueue(s, { key: "y" }).job
@@ -157,6 +157,19 @@ Item {
     Scheduler.markRunning(s, a, 7500)
     harness.check("transient gives up and delivers",
                   Scheduler.onResult(s, a, { kind: "transient" }, 7500).action === "deliver")
+
+    // A throttle's re-run is the lane's park, not the job failing: it costs
+    // the job none of its transient retries.
+    s = Scheduler.makeState()
+    a = Scheduler.enqueue(s, { key: "parked-then-transient" }).job
+    Scheduler.markRunning(s, a, 0)
+    Scheduler.onResult(s, a, { kind: "throttled", retryAfter: 1 }, 0)
+    Scheduler.markRunning(s, a, 1000)
+    Scheduler.onResult(s, a, { kind: "throttled", retryAfter: 1 }, 1000)
+    Scheduler.markRunning(s, a, 2000)
+    decided = Scheduler.onResult(s, a, { kind: "transient" }, 2000)
+    harness.check("a job parked by throttles still has its transient retries",
+                  decided.action === "retryAt" && decided.at === 4500, JSON.stringify(decided))
 
     // A legacy {error} answer is delivered as it always was.
     s = Scheduler.makeState()
@@ -197,12 +210,15 @@ Item {
     b = Scheduler.enqueue(s, { key: "n", owner: {} }).job
     Scheduler.markRunning(s, a, 0)
     c = Scheduler.enqueue(s, { key: "m2", owner: owner }).job
+    var token = a.token
     dropped = Scheduler.cancelOwner(s, owner)
-    harness.check("cancelOwner drops what has not started", dropped.length === 1 && dropped[0] === c)
-    harness.check("cancelOwner lets the in-flight job finish", s.running.length === 1 && s.running[0] === a)
+    harness.check("cancelOwner drops what has not started and what is running",
+                  dropped.length === 2 && dropped.indexOf(c) >= 0 && dropped.indexOf(a) >= 0)
+    harness.check("cancelOwner leaves the running job's late answer no token to match",
+                  s.running.length === 0 && a.token !== token)
     harness.check("cancelOwner leaves other owners alone", s.jobs.length === 1 && s.jobs[0] === b)
-
-    harness.check("depth counts queued and running", Scheduler.depth(s) === 2, Scheduler.depth(s))
+    Scheduler.markRunning(s, b, 0)
+    harness.check("depth counts queued and running", Scheduler.depth(s) === 1, Scheduler.depth(s))
   }
 
   // ── the queue itself, with real timers ──────────────────────────────
@@ -211,7 +227,8 @@ Item {
   RequestQueue { id: lonely; domain: "selftest-cancel"; concurrency: 1 }
 
   property var scenarios: [orderAndOnce, replaceThroughTheQueue, dedupeThroughTheQueue,
-                           throttleThroughTheQueue, hidingTheWindow, badCallbacks, cancelThroughTheQueue, repeatedCancel]
+                           throttleThroughTheQueue, hidingTheWindow, badCallbacks, cancelThroughTheQueue, cancelByHandle,
+                           repeatedCancel]
   property int at: -1
   function next() {
     harness.at++
@@ -358,14 +375,35 @@ Item {
       harness.check("cancelOwner answers the queued job as cancelled",
                     info !== null && info.cancelled === true, JSON.stringify(info))
       harness.check("cancelOwner: its work never started", ran === false)
-      // A handle cancels its own enqueue.
-      var handle = lonely.enqueue({ key: "byhand" }, function(ctx) { ctx.done({}) },
-                                  function(result, i) { info = i })
-      handle.cancel()
-      harness.delay(120, function() {
-        harness.check("a handle cancels its own job", info !== null && info.cancelled === true)
+      // A running job of an owner that goes is answered too, once: its own
+      // answer, should it still come, changes nothing.
+      var late = null, answers = 0
+      lonely.enqueue({ key: "running", owner: owner, flush: true }, function(ctx) {
+        late = ctx
+      }, function(result, i) {
+        answers++
+        info = i
+      })
+      harness.delay(60, function() {
+        lonely.cancelOwner(owner)
+        harness.check("cancelOwner answers the running job as cancelled and frees the lane",
+                      answers === 1 && info.cancelled === true && lonely.depth === 0 && lonely.writeDepth === 0)
+        late.done({ ok: true })
+        harness.check("and the running job's late answer is ignored", answers === 1 && lonely.depth === 0)
         harness.next()
       })
+    })
+  }
+
+  // A handle cancels its own enqueue.
+  function cancelByHandle() {
+    var info = null
+    var handle = lonely.enqueue({ key: "byhand" }, function(ctx) { ctx.done({}) },
+                                function(result, i) { info = i })
+    handle.cancel()
+    harness.delay(120, function() {
+      harness.check("a handle cancels its own job", info !== null && info.cancelled === true)
+      harness.next()
     })
   }
 

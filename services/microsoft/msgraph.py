@@ -27,6 +27,7 @@ import contextlib
 from dataclasses import dataclass, field
 from enum import Enum
 import fcntl
+from http.client import HTTPException  # `http` here is this module's request helper
 import json, os, sys, time, urllib.request, urllib.parse, urllib.error, uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -297,6 +298,9 @@ def request(method, url, body=None, headers=None, max_bytes=MAX_BODY,
             return error.code, raw
         except urllib.error.URLError as error:
             raise GraphError("network error: %s" % error.reason) from error
+        except (OSError, HTTPException) as error:
+            # The connection broke while the body was read.
+            raise GraphError("network error: the answer was cut off (%s)" % type(error).__name__) from error
 
     return ratelimit.attempt_loop(rate_key, rate_windows, once,
                                  reserve=settings.background_reserve if rate_key else 0)
@@ -329,7 +333,7 @@ def download(url, max_bytes, deadline):
             if error.code in THROTTLED_STATUSES:
                 raise ratelimit.Retry(wait_asked_by(error))
             return None
-        except (OSError, OverflowError):
+        except (OSError, OverflowError, HTTPException):
             return None
 
     try:

@@ -2,6 +2,10 @@
 import re
 
 import htmltree
+import tagpairs
+
+SPAN_OPENING = r"<span\b[^>]*>"
+SPAN_CLOSING = r"</span\b[^>]*>"
 
 # CSS basic colors; custom colors use hex or RGB, including OneNote exports.
 _NAMES = dict(zip(
@@ -46,20 +50,16 @@ def _parse_span(inline, match, state):
     if not color or set(attrs) != {"style"}:
         return None
     # Balance nested spans before parsing their contents as ordinary inline
-    # Markdown. Unclosed or unsupported HTML stays literal text.
-    depth = 1
-    for closing in re.finditer(r"</?span\b[^>]*>", state.src[match.end():], re.I):
-        depth += -1 if closing.group(0).startswith("</") else 1
-        if depth:
-            continue
-        end = match.end() + closing.start()
-        child = state.copy()
-        child.src = state.src[match.end():end]
-        state.append_token({"type": "text_color", "attrs": {"color": color},
-                            "children": inline.render(child)})
-        return match.end() + closing.end()
-    return None
+    # Markdown (tagpairs). Unclosed or unsupported HTML stays literal text.
+    closing = tagpairs.closing_tags(state, "span", SPAN_OPENING, SPAN_CLOSING).get(match.end())
+    if closing is None:
+        return None
+    child = state.copy()
+    child.src = state.src[match.end():closing[0]]
+    state.append_token({"type": "text_color", "attrs": {"color": color},
+                        "children": inline.render(child)})
+    return closing[1]
 
 
 def plugin(md):
-    md.inline.register("text_color", r"<span\b[^>]*>", _parse_span, before="inline_html")
+    md.inline.register("text_color", SPAN_OPENING, _parse_span, before="inline_html")

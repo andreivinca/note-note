@@ -31,6 +31,7 @@ import contextlib
 import errno
 import fcntl
 import json
+import math
 import os
 import time
 import uuid
@@ -51,6 +52,12 @@ PACE_TIMEOUT = 20.0
 # the honest answer is a real cooldown rather than three quick retries that
 # spend budget to learn nothing.
 DEFAULT_COOLDOWN = 60.0
+# The longest cooldown recorded. Microsoft's widest OneNote window is an hour
+# (400 requests per hour), so a service that asks for longer is asking for
+# more than any limit it has; a wait that long is cut to this, and every
+# admission cuts a stored one that is longer (a clock set back, a state file
+# from before this cap).
+MAX_COOLDOWN = 3600.0
 # A blip (503, a dropped connection) is worth one short wait in-process.
 SHORT_RETRY = 5.0
 
@@ -139,7 +146,7 @@ def _load(key):
     if isinstance(holders, list):
         st["holders"] = [h for h in holders if isinstance(h, list) and len(h) == 3][:64]
     cd = raw.get("cooldownUntil")
-    if isinstance(cd, (int, float)):
+    if isinstance(cd, (int, float)) and math.isfinite(cd):
         st["cooldownUntil"] = float(cd)
     return st
 
@@ -167,7 +174,7 @@ def _locked(key):
     """
     d = _dir()
     os.makedirs(d, mode=0o700, exist_ok=True)
-    fd = os.open(os.path.join(d, _safe(key) + ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    fd = os.open(os.path.join(d, _safe(key) + ".lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         st = _load(key)
@@ -209,6 +216,9 @@ def _reap(st, t):
         # The cooldown ran out: forget it here, so the next process to look
         # does not have to. (A still-throttled account simply reports another.)
         st["cooldownUntil"] = 0.0
+        st.dirty = True
+    if st["cooldownUntil"] > t + MAX_COOLDOWN:
+        st["cooldownUntil"] = t + MAX_COOLDOWN
         st.dirty = True
 
 
@@ -312,7 +322,7 @@ def slot(key, windows, now=time.time, sleep=time.sleep, reserve=0):
 def report_throttle(key, retry_after=DEFAULT_COOLDOWN, now=time.time):
     """Record that the service said no. Every process that starts during the
     cooldown then fails fast, without touching the network."""
-    until = now() + max(float(retry_after), 1.0)
+    until = now() + min(max(float(retry_after), 1.0), MAX_COOLDOWN)
     with _locked(key) as st:
         if until > st["cooldownUntil"]:
             st["cooldownUntil"] = until
@@ -352,6 +362,8 @@ def retry_after_of(headers):
 
     Graph's OneNote 429s usually carry no such header at all, which is why
     every caller has to decide what a missing one means (see DEFAULT_COOLDOWN).
+    A value that is not a finite number reads as missing; one longer than
+    MAX_COOLDOWN as MAX_COOLDOWN.
     """
     if headers is None:
         return None
@@ -363,9 +375,11 @@ def retry_after_of(headers):
         return None
     raw = str(raw).strip()
     try:
-        return max(0.0, float(raw))
+        seconds = float(raw)
     except ValueError:
-        pass
+        seconds = None
+    if seconds is not None:
+        return min(max(0.0, seconds), MAX_COOLDOWN) if math.isfinite(seconds) else None
     try:
         from email.utils import parsedate_to_datetime
         import datetime
@@ -374,7 +388,7 @@ def retry_after_of(headers):
             return None
         if when.tzinfo is None:
             when = when.replace(tzinfo=datetime.timezone.utc)
-        return max(0.0, (when - datetime.datetime.now(datetime.timezone.utc)).total_seconds())
+        return min(max(0.0, (when - datetime.datetime.now(datetime.timezone.utc)).total_seconds()), MAX_COOLDOWN)
     except (TypeError, ValueError, OverflowError, ImportError):
         return None
 

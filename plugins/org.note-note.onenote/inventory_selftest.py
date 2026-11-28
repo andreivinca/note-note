@@ -175,7 +175,7 @@ class InventoryTests(unittest.TestCase):
                 patch.object(onenote.notebook_inventory, "discover", return_value=([], [], [], [])) as discover, \
                 patch.object(onenote, "save_listing", side_effect=cache.update), \
                 patch.object(onenote, "out"):
-            onenote.cmd_onenote_list(False, incremental=True)
+            onenote.cmd_onenote_list(False)
         self.assertIsNone(discover.call_args.kwargs["progress"])
 
     def test_an_incomplete_discovery_keeps_the_cached_groups(self):
@@ -528,7 +528,7 @@ class InventoryTests(unittest.TestCase):
                 patch.object(onenote, "graph", graph), \
                 patch.object(onenote, "save_listing", side_effect=cache.update), \
                 patch.object(onenote, "out") as output:
-            onenote.cmd_onenote_list(False, incremental=True)
+            onenote.cmd_onenote_list(False)
         self.assertEqual(graph.call_args.args[1], SHARED + "/notebooks/family?$expand=" + inventory.NOTEBOOK_EXPAND)
         return output.call_args.args[0], cache
 
@@ -619,16 +619,21 @@ class InventoryTests(unittest.TestCase):
                 patch.object(onenote, "save_listing") as save, patch.object(provider_io, "out") as output:
             with self.assertRaises(SystemExit):
                 onenote.cmd_onenote_list(False)
-        save.assert_not_called()
+        # Discovery may note where it got to; what the cache lists stays.
+        for call in save.call_args_list:
+            saved = call.args[0]
+            self.assertEqual([saved[key] for key in ("notebooks", "sections", "pages")],
+                             [cache[key] for key in ("notebooks", "sections", "pages")])
         self.assertEqual(output.call_args.args[0], {"error": "Unavailable", "kind": "transient"})
 
     def test_page_routes_retain_the_shared_owner_after_a_poll(self):
         shared_section = inventory.section_record(dict(section("s", "family"), pagesUrl=SHARED + "/sections/s/pages"))
         cache = {"sections": [shared_section], "pages": []}
         with patch.object(onenote, "load_listing", return_value=cache), \
+                patch.object(onenote, "read_payload", return_value={"sectionId": "s", "interactive": True}), \
                 patch.object(onenote, "graph", return_value=(200, {"value": [{"id": "p", "title": "Shared page"}]})) as graph, \
-                patch.object(onenote, "save_listing"), patch.object(onenote, "out"):
-            onenote.cmd_onenote_pages(["s"])
+                patch.object(onenote, "save_listing", side_effect=cache.update), patch.object(onenote, "out"):
+            onenote.cmd_list_step("-")
             self.assertTrue(graph.call_args.args[1].startswith(SHARED + "/sections/s/pages?"))
             self.assertEqual(onenote.page_content_url("p"), SHARED + "/pages/p/content")
             self.assertEqual(onenote.resource_url("pages", "p"), SHARED + "/pages/p")
@@ -651,17 +656,23 @@ class InventoryTests(unittest.TestCase):
             stack.enter_context(patch.object(onenote, "load_order", return_value={}))
             stack.enter_context(patch.object(onenote, "files_read_granted", return_value=False))
             stack.enter_context(patch.object(onenote, "access_token", return_value="test-token"))
-            stack.enter_context(patch.object(onenote, "graph", side_effect=graph))
-            stack.enter_context(patch.object(onenote, "http", side_effect=pages))
+            listing = stack.enter_context(patch.object(onenote, "graph", side_effect=graph))
             saved = stack.enter_context(patch.object(onenote, "save_listing", side_effect=cache.update))
             output = stack.enter_context(patch.object(onenote, "out"))
+            payload = stack.enter_context(patch.object(onenote, "read_payload"))
             onenote.cmd_onenote_list(False)
-        answer = output.call_args.args[0]
+            listing.side_effect = pages
+            answers = []
+            for section_id in output.call_args.args[0]["pendingSections"]:
+                payload.return_value = {"sectionId": section_id, "interactive": True}
+                onenote.cmd_list_step("-")
+                answers.append(output.call_args.args[0])
+        answer = answers[-1]
         self.assertEqual([page["id"] for page in answer["pages"]], ["p"])
         self.assertEqual(len(answer["sections"]), 2)
         self.assertEqual(len(answer["notebooks"]), 2)
         self.assertFalse(answer["inventoryComplete"])
-        self.assertIn("Access denied", answer["listingWarnings"][0])
+        self.assertEqual([item.get("listingError") for item in answers], [None, "Access denied"])
         self.assertNotIn("forbidden", saved.call_args.args[0]["sectionPages"])
 
     def test_unreadable_relationship_keeps_cached_shared_pages(self):
@@ -688,6 +699,34 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(answer["sections"], cache["sections"])
         self.assertFalse(answer["inventoryComplete"])
         self.assertIn("HTTP 403", answer["listingWarnings"][0])
+
+    def test_a_200_that_is_not_a_listing_is_a_failed_listing(self):
+        # A body cut short reaches discovery as {"error": <the text>}, an
+        # empty one as {}: neither says the account has no notebooks, nor
+        # a notebook no sections.
+        for body in ({"error": '{"value":[{"id":"fam'}, {}):
+            with self.subTest(body=body):
+                def notebooks(method, url, **kwargs):
+                    if url == inventory.RECENT_NOTEBOOKS:
+                        return 200, {"value": []}
+                    return 200, body
+
+                with self.assertRaises(inventory.DiscoveryError):
+                    inventory.discover(notebooks, 500, 100000)
+
+                def sections(method, url, **kwargs):
+                    if url.startswith("/me/onenote/notebooks?"):
+                        return 200, {"value": [{"id": "family", "displayName": "Family Room",
+                                                "sectionsUrl": SHARED + "/notebooks/family/sections",
+                                                "sectionGroups": []}]}
+                    if url == inventory.RECENT_NOTEBOOKS:
+                        return 200, {"value": []}
+                    return 200, body
+
+                books, groups, found, warnings = inventory.discover(sections, 500, 100000)
+                self.assertEqual([book["id"] for book in books], ["family"])
+                self.assertEqual(found, [])
+                self.assertEqual(len(warnings), 1, warnings)
 
     def test_read_only_incoming_page_opens_with_its_permission(self):
         cache = {"notebooks": [{"id": "family", "userRole": "Reader"}],

@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from xml.etree import ElementTree as ET
@@ -89,7 +90,8 @@ class Files(unittest.TestCase):
         self.note.write_text("---\ntitle: Shopping\ntags: a, b\n---\nmilk\n", encoding="utf-8")
         read = self.operation("read")
         self.assertEqual((read["title"], read["body"]), ("Shopping", "milk\n"))
-        saved = self.operation("save", title="Groceries", body="milk\neggs\n")
+        saved = self.operation("save", title="Groceries", body="milk\neggs\n",
+                               base={"title": read["title"], "body": read["body"]})
         self.assertEqual(saved["preview"], "milk")
         self.assertEqual(self.note.read_text(encoding="utf-8"),
                          "---\ntitle: Groceries\ntags: a, b\n---\nmilk\neggs\n")
@@ -187,7 +189,7 @@ class Files(unittest.TestCase):
             self.operation("section", key="occupied")
 
     def test_save_and_delete_cannot_recreate_a_removed_note(self):
-        self.operation("save", title="New", body="newest")
+        self.operation("save", title="New", body="newest", base={"title": "", "body": "original"})
         self.assertIn("newest", self.note.read_text())
         self.operation("remove")
         with self.assertRaises(FileNotFoundError):
@@ -197,7 +199,8 @@ class Files(unittest.TestCase):
     def test_failed_image_copy_keeps_note_unchanged(self):
         with patch.object(images, "STAGING", str(self.root)):
             with self.assertRaises(OSError):
-                self.operation("save", title="", body="![](file://" + str(self.root / "absent.png") + ")")
+                self.operation("save", title="", body="![](file://" + str(self.root / "absent.png") + ")",
+                               base={"title": "", "body": "original"})
         self.assertEqual(self.note.read_text(), "original")
 
     def test_versions_distinguish_writes_within_one_second(self):
@@ -537,6 +540,31 @@ class Content(unittest.TestCase):
         self.assertEqual(eval(re.search(r"clipboardAnswerBytes: ([^\n]+)", backend)[1]), clipboard.MAX_IMAGE_ANSWER)
         self.assertIn("maxOutputBytes: backend.clipboardAnswerBytes", backend)
 
+    def test_the_omarchy_clipboard_reads_no_further_than_its_ceiling(self):
+        # A stand-in for wl-paste that offers more text than the policy takes,
+        # and never stops writing: the reader must refuse at the ceiling and
+        # return, rather than collect everything first.
+        work = tempfile.TemporaryDirectory(prefix="note-note-wl-paste-")
+        self.addCleanup(work.cleanup)
+        bin_dir = Path(work.name)
+        fake = bin_dir / "wl-paste"
+        fake.write_text("#!%s\nimport sys\n"
+                        "if '--list-types' in sys.argv:\n"
+                        "    print('text/plain')\n    print('image/png')\n    sys.exit()\n"
+                        "while True:\n    sys.stdout.buffer.write(b'x' * 65536)\n" % sys.executable)
+        fake.chmod(0o700)
+        env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+        reader = str(ROOT / "hosts/omarchy/clipboard.py")
+        started = time.monotonic()
+        text = subprocess.run([sys.executable, reader, "text"], capture_output=True, text=True,
+                              timeout=60, check=True, env=env)
+        self.assertEqual(json.loads(text.stdout), {"error": "the clipboard text is too large"})
+        self.assertLess(time.monotonic() - started, 30)
+        types = subprocess.run([sys.executable, reader, "types"], capture_output=True, text=True,
+                               timeout=10, check=True, env=env)
+        self.assertEqual(json.loads(types.stdout), {"types": ["text/plain", "image/png"], "image": "image/png",
+                                                    "text": True})
+
     def test_only_the_playback_component_imports_qt_multimedia(self):
         # Qt Multimedia is optional: the Omarchy shell does not install it.
         # A QML file importing a missing module fails to load, and so does
@@ -555,14 +583,18 @@ class Content(unittest.TestCase):
             match = re.search(r"var " + name + r" = (\d+)", js)
             self.assertIsNotNone(match, name)
             self.assertEqual(int(match[1]), getattr(dialect, name), name)
-        for name in ("BLANK_PARAGRAPH", "IMAGE_LEAD", "EMPTY_ITEM"):
+        for name in ("BLANK_PARAGRAPH", "IMAGE_LEAD", "EMPTY_ITEM", "INDENT_TEXT"):
             match = re.search(r'var ' + name + r' = ("[^"]*")', js)
             self.assertIsNotNone(match, name)
             self.assertEqual(json.loads(match[1]), getattr(dialect, name), name)
+        # The indent tools take one level as the dialect's.
+        self.assertIn("nbsp4: Dialect.INDENT_TEXT", (ROOT / "ui/editing/EditorApi.qml").read_text())
         native = (ROOT / "cpp/dialect.h").read_text()
         for name in ("QUOTE_PX", "LINE_HEIGHT_PCT", "IMAGE_LINE_GAP_PX", "CODE_MARGIN_PX", "CODE_PAD_PX"):
             self.assertEqual(int(re.search(r"constexpr qreal " + name + r" = (\d+);", native)[1]), getattr(dialect, name), name)
         self.assertEqual(chr(int(re.search(r"BLANK_PARAGRAPH = QChar\(0x([0-9a-f]+)\)", native)[1], 16)), dialect.BLANK_PARAGRAPH)
+        self.assertEqual(int(re.search(r"INDENT_TEXT = QString\((\d+), BLANK_PARAGRAPH\)", native)[1]) * dialect.BLANK_PARAGRAPH,
+                         dialect.INDENT_TEXT)
         self.assertEqual(re.search(r'MONO_FAMILY = QStringLiteral\("([^"]*)"\)', native)[1], dialect.MONO_FAMILY)
         for name in ("BOLD_WEIGHT", "HEAVY_WEIGHT"):
             self.assertEqual(int(re.search(r"constexpr int " + name + r" = (\d+);", native)[1]), getattr(dialect, name), name)

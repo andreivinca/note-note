@@ -51,9 +51,8 @@ and manual script environment overrides.
 | `canReorder`        | bool   | legacy shorthand for note rows within a tab; new providers declare each row's `reorder` group |
 | `canCreateSection`  | bool   | `createSection()` is supported; the provider supplies its creation action in `footerActions` |
 | `canImages`         | bool   | a pasted picture can be stored: the editor writes it into the note as `![](file:///…)` and `save()` must carry it to the backend. False (the default) makes ctrl+v say so rather than swallow the paste, and makes a rich paste holding a picture the plain paste. An image may carry a display width the author set with the editor's corner handle, written as `![alt](src){width=N}` — a provider stores it with the image if the backend can, and must at least round-trip the marker |
-| `tools`             | list   | optional: formatting-toolbar capabilities the backend can store — the `toolId`s under `ui/tools/` (`bold italic underline strikeout highlight textColor code h1 h2 h3 p ul ol todo indent outdent quote codeblock rule link`), plus `table` for the table and calendar tools, and any other capability a package's tool names; omitted = all (when `markdown`), `[]` = no toolbar. State it: a construct the backend flattens must not be offered, and a save holding one must fail rather than lose it. A rich paste honours the list too: colours the list lacks come off, and anything else it lacks makes the paste plain text (ui/PasteFit.js) |
-| `microsoftScopes`   | list   | Graph scopes the provider asks for when it creates its own Microsoft account |
-| `microsoftClientId` | string | the provider's own Microsoft app registration — the application (client) id of an Entra public client that allows personal and work accounts — that its Microsoft account signs in through. Every provider brings its own; none is shared |
+| `tools`             | list   | optional: formatting-toolbar capabilities the backend can store — the `toolId`s under `ui/tools/` (`bold italic underline strikeout highlight textColor code h1 h2 h3 p ul ol todo indent outdent quote codeblock rule link`), plus `table` for the table and calendar tools, `h4` `h5` `h6` and `listStyles` for deeper headings and list markers other than a list's default, which no toolbar tool makes but a rich paste can bring, and any other capability a package's tool names; omitted = all (when `markdown`), `[]` = no toolbar. State it: a construct the backend flattens must not be offered, and a save holding one must fail rather than lose it. A rich paste honours the list too: colours the list lacks come off, and anything else it lacks makes the paste plain text (ui/PasteFit.js) |
+| `conflictSource`    | string | optional: what the conflict view calls the other copy of a note (its "Keep …" choice); left out, the provider's `name`. Give it when `name` would not tell the two copies apart — the local notebooks go by the app's own name, so theirs is "File on disk" |
 | `logo`              | url    | optional: a mark shown at the head of every one of this provider's tabs, and beside the header title while one of them is open |
 | `sections`          | list   | `[{ key, name, rows, color?, count?, notes?, footerActions? }]` — one binder tab each; `count` overrides the tab's note count. `notes` (`[{ path, title, preview }]`) is every note the section holds, for search: give it when `rows` can hide notes (a folded tree); left out, the note rows are taken to be all of them |
 | `footerActions`     | list   | optional actions available before any tabs exist, such as creating the first notebook; otherwise each section supplies its own footer |
@@ -297,8 +296,8 @@ to the running instance and `rebuild()` is called.
 
 ## Functions
 
-- `refresh()` — (re)load; emit `changed` when `sections` are ready.
-- `load(path, cb)` → `cb({ title, body, editable, reason, error, base, view, recovered, conflict })`
+- `refresh()` — (re)load; emit `updated` when `sections` are ready.
+- `load(path, cb)` → `cb({ title, body, editable, reason, error, base, view, version, recovered, conflict, retry })`
   `reason` says, in the user's words, why `editable` is false — a note cut at
   a size limit, a page holding what the backend cannot write back. The host
   shows it once when the note opens. A read-only note without one opens in
@@ -307,8 +306,13 @@ to the running instance and `rebuild()` is called.
   the displayed document and passes it back in `save` options. A provider
   must not infer the active editor's baseline from its body cache or from a
   load callback that the host may have discarded.
+  `version` (optional) is the change marker of the text this answers, read
+  with it: the host compares later listings with it (rows' `version`), so a
+  value taken from a listing that landed meanwhile can hide a change.
   `recovered: true` means this is an unsaved recovery draft. The host keeps
-  it marked unsaved and shows the common conflict view if `conflict` exists.
+  it marked unsaved and shows the common conflict view if `conflict` exists;
+  with `retry: true` instead, the draft merges cleanly now and the host saves
+  it again at once.
   May return a handle `{ cancel() }` — `services.requests`' `enqueue()` hands
   you one. The host cancels the load of a note the user has already stepped
   past (Ctrl+↑/↓ through a slow provider), so the note they stopped on is not
@@ -320,7 +324,7 @@ to the running instance and `rebuild()` is called.
   name their images by a relative path (the local provider's `.assets/`):
   the editor resolves the links against it and the converter measures the
   files through it. Leave it out when every image is an absolute file:// URL.
-- `save(path, title, body, cb, options)` → `cb({ error, warning, conflict })`
+- `save(path, title, body, cb, options)` → `cb({ error, warning, conflict, version, merged })`
   `options` is optional; `view` identifies the captured document's baseline,
   and `resolution` carries explicit choices from the conflict view.
   A merge-aware provider returns `{error, conflict}` when a
@@ -328,8 +332,15 @@ to the running instance and `rebuild()` is called.
   The shared [Python merge library](../lib/notemerge/README.md) implements the
   algorithm, conflict protocol, editing baselines and private recovery storage.
   Providers own format conversion, account identity and conditional writes.
-  The OneNote provider is the first integration. Existing providers can ignore
-  `options` and retain their four-argument function.
+  The OneNote provider and the local notebooks use it. Existing providers can
+  ignore `options` and retain their four-argument function.
+  `version` is the note's change marker as this save left it — the value its
+  row shows from now on. Answer it: without one the host takes the row's
+  version when the save lands, which is the one from before it, and reloads
+  the note as changed elsewhere once a listing shows the new one.
+  `merged: true` says the save wrote more than the editor's text (another
+  copy's edits merged in); the host then keeps no copy of the document as
+  saved, and the provider's `noteChanged(path)` brings the rest in.
   Call `cb` exactly once, always. A save superseded by a newer one answers
   `{}`: the newer save contains this one's intent and answers for it. A save
   you could not send at all — your lane emptied by a sign-out, your provider
@@ -538,7 +549,7 @@ sizes, HTTP response bodies, list lengths, cached downloads — before it
 reaches the host. The host never reads provider data from disk or network
 itself; it only retains what `sections` and `load()` hand it, so an unbounded
 provider means unbounded shell memory. Each built-in declares its limits at
-the top of its files (`maxNoteBytes` in `plugins/org.note-note.local/Provider.qml`,
+the top of its files (`MAX_NOTE_BYTES` in `plugins/org.note-note.local/notefile.py`,
 `MAX_*` in `sticky.py` / `onenote.py`); a note that is too large should be
 listed but fail `load()` with an explanatory error, or return an explanatory
 body with `editable: false`. It must never become an editable partial note. Read a file once with a hard ceiling and use those bytes — a
@@ -567,16 +578,23 @@ Component.onDestruction: { if (services && services.requests) services.requests.
 - `services.requests.queueFor(key, provider)` → the lane for `key`, made on
   first ask. `provider` is optional and only used to name it in a status
   message ("OneNote is rate-limited — retrying in 40s").
-- `services.requests.cancelOwner(owner)` → drop everything queued for that
-  owner across every lane. Call it on destruction and on sign-out.
+- `services.requests.cancelOwner(owner)` → answer everything queued or
+  running for that owner, across every lane, as cancelled; a running job's
+  own answer, should it still come, is ignored. Call it on destruction and
+  on sign-out.
 
-A lane exposes `depth`, `cooling`, `cooldownRemaining`, `paused` (the host
-sets it while the window is hidden) and the signal `updated()`, plus:
+A lane exposes `depth`, `writeDepth` (the accepted writes among them, which a
+close and a settings change wait on), `cooling`, `cooldownRemaining`, `paused`
+(the host sets it while the window is hidden) and the signal `updated()`,
+plus:
 
 ```qml
-var handle = rq.enqueue(opts, start, settled)   // handle.cancel()
+var handle = rq.enqueue(opts, start, settled)   // handle.cancel(), handle.promote()
 rq.cancelOwner(owner)
 ```
+
+`handle.promote()` moves a queued background job to interactive priority —
+a section the user just unfolded, say — and does nothing once it runs.
 
 | `opts` | meaning |
 |---|---|
@@ -604,7 +622,7 @@ script printed, and the lane reads one field of it:
 | `kind` | what the lane does |
 |---|---|
 | `"throttled"` | park **the whole lane** until `retryAfter` seconds have passed (10s → 20s → 40s → 60s when the field is absent), then re-run this job at the head of the queue. Retried for as long as the app is open |
-| `"transient"` | re-run **this job only**, after 2.5s, 5s, 10s; the third answer is delivered whatever it says |
+| `"transient"` | re-run **this job only**, after 2.5s and then 5s; the third answer is delivered whatever it says. A throttle's re-run spends none of these |
 | anything else | delivered as it stands — including a plain `{ "error": … }`, which is what every script answered before this existed |
 
 ### Microsoft retry policies
@@ -688,12 +706,14 @@ except ratelimit.Throttled as t:
 
 `services.microsoft.create(providerId, scopes, clientId)` returns an account
 of the provider's own (see `services/microsoft/Account.qml`): it signs in
-through the provider's own app registration (`clientId`, your
-`microsoftClientId`) into its own token file
+through the provider's own app registration — `clientId`, the application
+(client) id of an Entra public client that allows personal and work accounts;
+every provider brings its own and none is shared — into its own token file
 (`~/.local/state/omarchy/note-note-ms-<providerId>.json`), for only the
-scopes it asked for — so nothing about one provider's account touches
-another's. It exposes `configured`, `signedIn`, `account`, `hasScope(s)`,
-`login()`, `relogin()`, `logout()`, `refresh()`, `env` (environment for
+Graph `scopes` it asked for — so nothing about one provider's account
+touches another's. It exposes `configured`, `signedIn`, `loggingIn` (a sign-in is
+under way), `account`, `hasScope(s)`, `login()`, `relogin()`,
+`cancelLogin()`, `logout()`, `refresh()`, `env` (environment for
 processes that run `msgraph.py`-based scripts), `scriptDir`, and the signals
 `updated()`, `signedOut()`, `statusFailed(error)` and `signOutFailed(error)`.
 `updated()` fires for every answer; `signedOut()` is the transition — a

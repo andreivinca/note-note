@@ -164,7 +164,7 @@ def test_writes_that_must_not_repeat(verbose):
 
     payload = os.path.join(WORK, "note.json")
     with open(payload, "w") as f:
-        json.dump({"title": "New page", "body": "hello\n"}, f)
+        json.dump({"title": "New page", "body": ""}, f)
     with recorded_graph_raw() as seen, patch.object(onenote, "merge_account", return_value="selftest"):
         with contextlib.redirect_stdout(io.StringIO()):
             onenote.cmd_onenote_create("section-1", payload)
@@ -172,6 +172,19 @@ def test_writes_that_must_not_repeat(verbose):
     failures += check("a page create may not be re-run",
                       creates and all(c["retry_policy"] is msgraph.RetryPolicy.NEVER for c in creates),
                       "%r" % (creates,))
+
+    # A page is made empty: text sent with it would be written nowhere.
+    with open(payload, "w") as f:
+        json.dump({"title": "New page", "body": "hello\n"}, f)
+    printed = io.StringIO()
+    with recorded_graph_raw() as seen, patch.object(onenote, "merge_account", return_value="selftest"):
+        with contextlib.redirect_stdout(printed):
+            try:
+                onenote.cmd_onenote_create("section-1", payload)
+            except SystemExit:
+                pass
+    failures += check("a page create carrying text is refused before any request",
+                      not seen and "error" in json.loads(printed.getvalue()), printed.getvalue())
 
     if verbose:
         print("  %r" % (seen,))

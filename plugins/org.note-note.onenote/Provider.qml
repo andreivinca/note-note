@@ -29,19 +29,19 @@ LaneProvider {
   // Files.ReadWrite reads the notebooks' section order and writes page
   // order and blank-line removals into their section files.
   readonly property var microsoftScopes: ["Notes.ReadWrite", "Files.ReadWrite"]
-  // What the page can hold (PROVIDERS.md). Not a quote, a code block, inline
+  // What the page can hold (docs/providers.md). Not a quote, a code block, inline
   // code or a rule: onenote_md.py writes each as a look its reader has no
   // reading for, so they would come back as plain text — and a save holding
   // one is refused (onenote.py, keeps_formatting) rather than flattened.
   readonly property var tools: ["bold", "italic", "underline", "strikeout", "highlight", "textColor",
-                                "h1", "h2", "h3", "p", "ul", "ol", "listStyles", "todo", "indent", "outdent",
-                                "table", "link", "currentMonth", "nextMonth", "customMonth"]
+                                "h1", "h2", "h3", "h4", "h5", "h6", "p", "ul", "ol", "listStyles", "todo", "indent", "outdent",
+                                "table", "link"]
   // This provider's own app registration: an Entra public client for
   // personal and work accounts, registered by the author, that every user
   // of OneNote here signs in through. Sticky Notes has one of its own.
   readonly property string microsoftClientId: "1ed713b0-195a-4360-88b4-993f3aeaa262"
 
-  // This provider's one setting (PROVIDERS.md), assigned by the host from
+  // This provider's one setting (docs/providers.md), assigned by the host from
   // config.providers.onenote.notebookTabs: each notebook a binder tab of its
   // own by default; the whole tree in one OneNote tab when false.
   settings: ["notebookTabs"]
@@ -363,7 +363,7 @@ LaneProvider {
         && Math.floor(page.level) === page.level
     })
   }
-  // A page's right-click menu (PROVIDERS.md, `menu`) where the notebook can
+  // A page's right-click menu (docs/providers.md, `menu`) where the notebook can
   // be written: the app's own delete.
   readonly property var noteMenu: [{ id: "delete", title: "Delete", icon: "󰆴", command: "deleteNote" }]
 
@@ -1275,7 +1275,7 @@ LaneProvider {
     discoveryRetry.stop()
     root.rq.enqueue({ key: "list", mode: force ? "replace" : "dedupe", priority: 1,
                       runWhenPaused: true, owner: root, label: "listing" },
-      function(ctx) { root.runScript(["list", "--incremental"].concat(force ? ["--force"] : ["--max-age", "600"]), "", ctx) },
+      function(ctx) { root.runScript(["list"].concat(force ? ["--force"] : ["--max-age", "600"]), "", ctx) },
       function(r) {
         if (generation !== root.listGeneration) {
           return
@@ -1584,11 +1584,11 @@ LaneProvider {
       })
   }
 
-  // A save the lane never sent. Superseded means a newer save of the same
-  // note carries this one's intent and answers for it: `{}`. Cancelled — the
-  // lane emptied on sign-out, or this provider going — means nobody will, and
-  // that is a failure the host must hear: an accepted save finishes or fails
-  // out loud (business-requirements.md), never silently.
+  // A save is merged with the page as OneNote has it now (onenote.py update),
+  // against the editing view the host captured with the document. A page
+  // being deleted, or in a notebook shared read-only, refuses it; a page
+  // still being made holds it until it exists. Only the newest save of a
+  // page updates the model, and a merged one asks the host to reload.
   function save(path, title, body, cb, options) {
     var id = idOf(path)
     if (root.pendingDeletes[id]) {

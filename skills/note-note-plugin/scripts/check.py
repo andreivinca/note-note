@@ -27,7 +27,7 @@ def installed_apps():
     flatpak = Path("app") / APP_ID / "current/active/files/share/note-note"
     # This skill ships at skills/note-note-plugin/ inside the app's own tree.
     beside_skill = Path(__file__).resolve().parents[3]
-    return [beside_skill, config / "omarchy/plugins" / APP_ID, data / "flatpak" / flatpak,
+    return [beside_skill, config / "omarchy/plugins" / APP_ID, data / "note-note", data / "flatpak" / flatpak,
             Path("/var/lib/flatpak") / flatpak, Path("/usr/local/share/note-note"), Path("/usr/share/note-note")]
 
 
@@ -118,7 +118,8 @@ def main():
     config_dir = Path(arguments.config).expanduser()
     settings = plugin_settings(config_dir)
     for package_id in arguments.enable:
-        settings[package_id] = dict(settings.get(package_id, {}), enabled=True)
+        entry = settings.get(package_id)
+        settings[package_id] = dict(entry if isinstance(entry, dict) else {}, enabled=True)
     print("App:     " + str(app))
     print("Plugins: " + str(config_dir / "plugins"))
     print("Themes:  " + str(config_dir / "themes"))

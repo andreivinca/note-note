@@ -93,7 +93,7 @@ Item {
         test.phase = 2
       } else if (test.phase === 2 && test.indexReply) {
         test.check("two indexing jobs run while the window is hidden", lane.paused && test.steps === 2)
-        test.check("indexing is not treated as a write to drain", lane.pendingFor(cache, true) === 0)
+        test.check("indexing is not treated as a write to drain", lane.writeDepth === 0)
         lane.paused = false
         lane.enqueue({ key: "interactive", priority: 0, owner: test }, function(ctx) {
           test.interactiveDone = true
@@ -118,6 +118,24 @@ Item {
         test.phase = 5
       } else if (test.phase === 5 && test.ticks > 160 && !cache.syncing) {
         test.check("refresh preserves the absolute budget resume time", cache.resumeAt === test.resumeAt)
+        // The status reads the lane's park alone, so only a park starting or
+        // ending is news to the host — not every job the lane moves, nor
+        // each second of a park's countdown.
+        var moves = 0
+        var moved = function() { moves++ }
+        cache.updated.connect(moved)
+        lane.bump()
+        lane.bump()
+        var quiet = moves
+        lane.queue.cooldownUntil = Date.now() + 60000
+        lane.bump()
+        lane.bump()
+        var parked = moves
+        lane.queue.cooldownUntil = 0
+        lane.bump()
+        cache.updated.disconnect(moved)
+        test.check("the lane moving tells the host nothing; its park starting and ending does",
+                   quiet === 0 && parked === 1 && moves === 2)
         test.failSearch = true
         var notices = 0
         var notice = function() { notices++ }

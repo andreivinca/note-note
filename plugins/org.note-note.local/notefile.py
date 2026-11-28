@@ -28,6 +28,9 @@ import re
 
 FENCE = "---"
 TITLE_KEY = "title:"
+# A note bigger than this is listed but neither loaded, saved nor searched:
+# it is almost certainly not a note.
+MAX_NOTE_BYTES = 2 * 1024 * 1024
 BOM = "\ufeff"
 PREVIEW_CHARS = 200
 _LINE_END = re.compile(r"\r\n|\r|\n")
@@ -62,17 +65,22 @@ def split(text):
         if line == FENCE:
             return title, text[after:], extra
         if line.startswith(TITLE_KEY) and not title:
-            title = line[len(TITLE_KEY):].replace("\t", " ").strip()
+            title = one_line(line[len(TITLE_KEY):])
         else:
             extra.append(line)
     return "", text, []
 
 
+def one_line(title):
+    """A title as the format keeps it: one line, tabs as spaces, trimmed —
+    what `split` reads back from what `serialize` writes."""
+    return " ".join(_LINE_END.split(title)).replace("\t", " ").strip()
+
+
 def serialize(title, body, extra=()):
     """The file for a title, a body and the front-matter lines kept from
     the file being replaced. A title is one line, whatever it was typed as."""
-    title = " ".join(_LINE_END.split(title)).strip()
-    front = [FENCE, TITLE_KEY + " " + title] + list(extra) + [FENCE]
+    front = [FENCE, TITLE_KEY + " " + one_line(title)] + list(extra) + [FENCE]
     return "\n".join(front) + "\n" + body
 
 

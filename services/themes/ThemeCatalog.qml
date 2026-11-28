@@ -52,18 +52,11 @@ Item {
     return catalog.load(catalog.descriptors, callback)
   }
 
+  // In no order of its own: the picker that shows them orders its choices.
   function list() {
     return Object.keys(catalog.entries).map(function(id) {
       var entry = catalog.entries[id]
       return { id: id, label: entry.value.name, detail: entry.descriptor.packageName }
-    }).sort(function(a, b) {
-      if (a.id === SystemTheme.themeId) {
-        return -1
-      }
-      if (b.id === SystemTheme.themeId) {
-        return 1
-      }
-      return a.label.localeCompare(b.label) || a.id.localeCompare(b.id)
     })
   }
 }

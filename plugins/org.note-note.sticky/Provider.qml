@@ -60,7 +60,7 @@ LaneProvider {
     return ""
   }
 
-  // A note's right-click menu (PROVIDERS.md, `menu`): the app's own delete.
+  // A note's right-click menu (docs/providers.md, `menu`): the app's own delete.
   readonly property var noteMenu: [{ id: "delete", title: "Delete", icon: "󰆴", command: "deleteNote" }]
 
   function rebuild() {
@@ -228,15 +228,25 @@ LaneProvider {
           }
           return
         }
-        if (!r.error) {
-          var saved = noteAt(path)
-          if (saved) {
-            saved.body = body
+        if (r.error) {
+          if (cb) {
+            cb({ error: r.error })
           }
-          rebuild()
+          return
         }
+        // The note's version is its stamp, the one the next listing shows:
+        // answered with the save, the host knows the note as saved here.
+        var saved = null
+        root.notes = root.notes.map(function(note) {
+          if (note.id !== id) {
+            return note
+          }
+          saved = Object.assign({}, note, { body: body, modified: r.modified || note.modified })
+          return saved
+        })
+        rebuild()
         if (cb) {
-          cb(r.error ? { error: r.error } : {})
+          cb({ version: saved ? saved.modified || "" : "" })
         }
       })
   }

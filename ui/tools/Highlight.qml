@@ -16,11 +16,14 @@ Tool {
     if (range.from === range.to) {
       return
     }
-    var lit = Dialect.hasHighlight(range.html, editor.codeChipColour)
     // Off: only the marker background goes; text keeps its colour and code
     // its chip.
-    var html = lit ? Dialect.withoutBackground(range.html, editor.codeChipColour, true)
-                   : '<span style="background-color:' + editor.highlightColour + ';">' + range.html + "</span>"
-    editor.replaceInline(html, true)
+    if (Dialect.hasHighlight(range.html, editor.codeChipColour)) {
+      editor.replaceInline(Dialect.withoutBackground(range.html, editor.codeChipColour, true), true)
+      return
+    }
+    editor.wrapEachParagraph(function(html) {
+      return '<span style="background-color:' + editor.highlightColour + ';">' + html + "</span>"
+    }, true)
   }
 }

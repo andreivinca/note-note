@@ -9,7 +9,7 @@ import onenote
 import ratelimit
 import section_changes as changes
 
-DELTA = onenote.GRAPH + "/me/drive/root/delta"
+DELTA = onenote.msgraph.GRAPH + "/me/drive/root/delta"
 OWNED = {"id": "0-ABCDEF0123456789!100", "userRole": "Owner"}
 SHARED = {"id": "0-1111111111111111!7", "userRole": "Contributor"}
 SECTIONS = [{"id": "0-ABCDEF0123456789!101", "notebookId": OWNED["id"]},
@@ -70,12 +70,12 @@ class ReadTests(unittest.TestCase):
 
     def test_a_cursor_must_continue_a_graph_drive_delta(self):
         for url in ("https://graph.microsoft.com.evil.example/v1.0/drives/a/root/delta",
-                    onenote.GRAPH + "/me/onenote/pages", "http://graph.microsoft.com/v1.0/drives/a/root/delta",
+                    onenote.msgraph.GRAPH + "/me/onenote/pages", "http://graph.microsoft.com/v1.0/drives/a/root/delta",
                     None, 7):
             with self.subTest(url=url):
                 self.assertEqual(changes.cursor_url(url), "")
         graph = Graph(page([], delta_link=DELTA + "?token=now"))
-        self.assertEqual(changes.read(graph, onenote.GRAPH + "/me/onenote/pages", TRACKED)[0], TRACKED)
+        self.assertEqual(changes.read(graph, onenote.msgraph.GRAPH + "/me/onenote/pages", TRACKED)[0], TRACKED)
         self.assertEqual(graph.urls, [changes.START])
 
     def test_a_failed_round_or_a_round_without_a_cursor_is_an_error(self):

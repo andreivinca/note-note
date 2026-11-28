@@ -14,6 +14,11 @@ MAX_LINES = 20000
 MAX_REFINE_TOKENS = 4096
 
 
+class MergeRefused(ValueError):
+    """A save the merge will not take, worded for the person saving: a
+    provider shows its message as it stands."""
+
+
 class _TokenMatcher(SequenceMatcher):
     """Spaces and repeated checklist markers are useful alignment anchors."""
 
@@ -139,7 +144,7 @@ def snapshot(note):
         if not isinstance(value, str):
             raise ValueError("note %s must be text" % field)
         if len(value.encode("utf-8")) > MAX_TEXT or len(value.splitlines()) > MAX_LINES:
-            raise ValueError("note is too large to merge safely")
+            raise MergeRefused("note is too large to merge safely")
         result[field] = value
     return result
 

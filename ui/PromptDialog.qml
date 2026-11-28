@@ -6,7 +6,8 @@ import "../design/controls"
 // menu item or a footer button that names a `prompt` — or a row's new one,
 // for an item that renames it (docs/providers.md). The card is the one every
 // form popup has (PopupForm), on a popup's surface: Enter goes ahead with a
-// nonempty name; Escape or a click outside the card lets it go.
+// nonempty name; Escape or a click outside the card lets it go. No button
+// or wheel reaches what is under it while it is open.
 FocusScope {
   id: dialog
   // What is asked, or null when nothing is: { message, icon, placeholder,
@@ -45,7 +46,11 @@ FocusScope {
     color: dialog.scrim
     MouseArea {
       anchors.fill: parent
+      acceptedButtons: Qt.AllButtons
       onClicked: dialog.canceled()
+      onWheel: function(wheel) {
+        wheel.accepted = true
+      }
     }
   }
 
@@ -62,6 +67,10 @@ FocusScope {
     // A click on the card is not a click outside it.
     MouseArea {
       anchors.fill: parent
+      acceptedButtons: Qt.AllButtons
+      onWheel: function(wheel) {
+        wheel.accepted = true
+      }
     }
 
     PopupForm {

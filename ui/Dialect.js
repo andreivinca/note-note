@@ -10,7 +10,7 @@ var IMAGE_LINE_GAP_PX = 8
 // The native text inspector's interface the editor was written against
 // (cpp/textblocks.h, TextBlocks::Version): a built module of another
 // version is refused whole at load.
-var NATIVE_VERSION = 9
+var NATIVE_VERSION = 10
 
 // The invisible characters the editor itself plants, mirrored from
 // services/markdown/qthtml/dialect.py: Markdown has no empty paragraph, so a
@@ -22,6 +22,9 @@ var BLANK_PARAGRAPH = "\u00a0"
 var IMAGE_LEAD = "\u00a0"
 // Qt drops a list item with no content, so an empty checkbox carries this.
 var EMPTY_ITEM = "\u00a0"
+// Nor has Markdown a paragraph indent: an indented paragraph starts with
+// this per level.
+var INDENT_TEXT = "\u00a0\u00a0\u00a0\u00a0"
 
 // The inline-code family, exactly as dialect.MONO_FAMILY: a run is code
 // when this generic family is among the families its style names, not

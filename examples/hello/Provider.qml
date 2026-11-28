@@ -1,9 +1,10 @@
 import QtQuick
 import QtQuick.Controls
 
-// The smallest useful provider: one section, notes kept in memory, and a
-// setup screen of its own (a name) that it stores in its state. Copy it to
-// the shared user plugins/hello/ directory and enable org.example.hello.
+// The smallest useful provider: one section, notes kept in the provider's
+// state (saveState, which the host stores in its state file), and a setup
+// screen of its own (a name) stored the same way. Copy it to the shared user
+// plugins/hello/ directory and enable org.example.hello.
 Item {
   id: root
 
@@ -17,8 +18,6 @@ Item {
   readonly property bool canDelete: true
   readonly property bool canReorder: false
   readonly property bool canCreateSection: false
-  readonly property var microsoftScopes: []
-  readonly property string microsoftClientId: ""
 
   property var host: null
   property var services: null
@@ -87,26 +86,37 @@ Item {
   function toggleTree(id) {}
   function setOrder(sectionKey, paths) {}
 
-  function load(path, cb) { var n = noteAt(path); cb(n ? { title: n.title, body: n.body, editable: true } : { error: "unknown note" }) }
+  function load(path, cb) {
+    var n = noteAt(path)
+    cb(n ? { title: n.title, body: n.body, editable: true } : { error: "unknown note" })
+  }
+  // A save answers once, always: what it could not keep is an error, never
+  // a success the host would take for a kept note.
   function save(path, title, body, cb) {
     var n = noteAt(path)
-    if (n) {
-      n.title = title
-      n.body = body
+    if (!n) {
+      cb({ error: "unknown note" })
+      return
     }
-    rebuild(); root.persistRequested()
+    root.notes = root.notes.map(function(x) {
+      return x === n ? { id: n.id, title: title, body: body } : x
+    })
+    rebuild()
+    root.persistRequested()
     cb({})
   }
   function create(target, cb) {
     var n = { id: root.nextId++, title: "", body: "" }
     root.notes = root.notes.concat([n])
-    rebuild(); root.persistRequested()
+    rebuild()
+    root.persistRequested()
     cb({ path: root.id + ":" + n.id })
   }
   function remove(path, cb) {
     var n = noteAt(path)
     root.notes = root.notes.filter(function(x) { return x !== n })
-    rebuild(); root.persistRequested()
+    rebuild()
+    root.persistRequested()
     cb({})
   }
 
@@ -134,7 +144,7 @@ Item {
 
       Text {
         textFormat: Text.PlainText
-        text: "This example provider keeps notes in memory and only needs to know your name. Settings never leave the provider."
+        text: "This example provider keeps its notes in the app's state and only needs to know your name. Settings never leave the provider."
         color: root.colors.menu.text
         font.family: root.style.font.menuFamily
         font.pixelSize: root.style.font.body
