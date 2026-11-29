@@ -34,6 +34,21 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.0.53" date="2026-11-29">
+      <description>
+        <p>OneNote spends far fewer of Microsoft's hourly requests. A page
+        you opened before opens at once from this device while OneDrive
+        reports its section unchanged, and your own saves are no longer
+        taken for changes made elsewhere. What you type is kept on this
+        device within a couple of seconds and written to OneNote soon
+        after, at once while the hourly allowance is easy and further apart
+        as it runs down.</p>
+        <p>Pages in notebooks shared with you are checked for changes the
+        same way as your own. Right-click a OneNote page to open it in
+        OneNote on the web or to copy its link. About, last in the menu,
+        shows the version you are running.</p>
+      </description>
+    </release>
     <release version="1.0.52" date="2026-11-28">
       <description>
         <p>Notes that could not be saved now save: a list item starting
