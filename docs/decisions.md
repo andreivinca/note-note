@@ -1151,3 +1151,85 @@ in that order while `Provider.qml` placed each holder's children by rank.
 Two forms of one walk, and a policy split across two languages that agreed
 only because the Python sort ran before the QML one: a change to either
 had to touch both.
+
+## 2026-11-29: a OneNote save is staged, then written, and the writes are spaced
+
+A OneNote save is at least two requests against 350 an hour, and autosave
+fired one a second and a half after every pause: twenty seconds of steady
+writing per save spent the hour, and then the lane parked with the newest
+text only in memory.
+
+*Chosen:* two steps. `stage` keeps the text on the device with no request,
+on a queue of its own beside the lane (`onenote-drafts`); `update` writes
+what is staged, and answers how long the next save should wait
+(`ratelimit.spacing`). The lane holds its saves until then (`held`,
+`holdUntil`), a newer one replacing the held one. The hold ends whenever
+nothing newer can come: the window hidden, an operation holding the note
+still while it waits for the accepted writes (`settling`), or a section's
+request waiting for the saves accepted before it (the provider's own
+`afterWrites`, which the host does not see). A save's cost is
+what it asked of each budget, less the pictures it happened to fetch. Only `stage` writes a draft, so an `update` can only write the
+newest text handed over; one that finds nothing staged was overtaken by an
+earlier save and answers what that save wrote.
+
+*Considered:* a longer pause in the provider's own save schedule
+(`noteEdited`), which the contract already allows and which needs nothing
+new. *Rejected:* the text then stays in the editor for the whole wait, and
+a crash loses it. The wait is only acceptable once the text is on disk, and
+the provider has no text until the host hands it over.
+
+*Considered:* `update` carrying the text and staging it again, as it did.
+*Rejected:* a save of older text that starts just after newer text was
+staged would stage the older text back over it.
+
+*Considered:* a fixed gap between saves. *Rejected:* it slows the light use
+that never comes near the budget. Nothing is spaced while less than half of
+the hour is spent.
+
+## 2026-11-29: OneDrive's word on a section is kept, and it decides what is read
+
+The provider asked OneDrive which sections changed and kept nothing of the
+answer but the cursor: the provider's QML held the last minutes in memory to
+decide whether to check the open page, and every page was read from OneNote
+again after a restart.
+
+*Chosen:* a ledger in Python (`section_changes.Ledger`), persisted, the one
+owner of what OneDrive said and of the time rules about it (Graph's lag, the
+echo of this app's own writes). It answers the provider's two questions:
+whether the open page is due a check (`changes` answers `{check}`), and
+whether a page kept on the device is still the page OneNote holds. The
+provider's QML keeps no clock for either.
+
+*Chosen:* this app's own writes are told to the ledger, and the report that
+follows one starts no checks and unsettles no kept page; one check is owed
+once Graph can show whatever came with it. A check counts when a read makes
+it, not when it is asked for: the owed one stays owed, and a changed
+section's open page stays due, until the page has been read late enough,
+however often the budget put the read off. Only a report that covers at
+most two minutes is taken for a write's own: one that reaches further back,
+as the first round after the window was hidden does, may hold anyone's
+change. Within those two minutes a report cannot be told apart from another
+device's change. *Accepted:* such a change to another page of the section
+is found late, at that page's next save or the section's next change. Before, a page read earlier in the
+session was trusted on a timestamp Graph often does not move at all.
+
+*Chosen:* a page opens from the device first, outside the lane, and is
+confirmed through the lane unless it is known current. *Considered:* asking
+first and showing after. *Rejected:* the page is then unreadable while the
+lane is parked, and every open waits for a round it usually does not need.
+
+*Chosen:* a shared notebook's section is watched by its file's change
+marker, one request for the open section. *Considered:* a delta cursor per
+shared notebook. *Rejected for now:* the poll and the open only ever ask
+about one section, and a cursor per folder in another account's drive is
+more state for the same answer.
+
+## 2026-11-29: where the budget goes is counted, not shown
+
+Every admitted request is counted in its rate key's state file by the hour
+and the command (`ratelimit.usage`), and `onenote.py usage` prints it.
+
+*Considered:* the counts in `debugState`. *Rejected:* `debugState` answers
+at once from what the QML holds, and the counts live in a file the scripts
+own. Showing them there needs either a second copy kept current by a
+process run for nothing else, or the QML reading the pacer's state format.

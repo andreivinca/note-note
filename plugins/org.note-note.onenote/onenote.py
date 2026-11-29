@@ -18,11 +18,19 @@
   onenote.py list-step <file|->       -> one page-list response for {"sectionId", "interactive"?}
   onenote.py section-order            -> {"sectionRanks","sectionOrderWarnings"}: the custom section order
   onenote.py reorder-pages <file|->   -> save {"sectionId", "expected", "order"} and return the inventory holding it
-  onenote.py page <id> [--check]        -> {"title","body"(markdown),"editable","view"}
-  onenote.py changes                    -> {"tracked":[sectionId],"changed":[sectionId]}: the sections
-                                           OneDrive says changed since the last call
+  onenote.py page <id>                  -> {"title","body"(markdown),"editable","view"}: the page opened,
+                                           from this device when OneDrive vouches for the page kept here
+  onenote.py page <id> --cached         -> the same from this device alone, no request, with "current":
+                                           whether it is known to be the page OneNote holds; or {"miss":true}
+  onenote.py page <id> --check          -> the page read from OneNote again, without a view
+  onenote.py changes [<sectionId> [<id>]] -> {"check":bool}: one round of what OneDrive says changed, and
+                                           whether the open page, <id> in that section, is due a check
   onenote.py recording <src> <title>    -> {"url"}: a recording's playable file, fetched to play it
-  onenote.py update <id> <file>         -> reads {"title","body","view","resolution"?}
+  onenote.py stage <id> <file|->        -> {"ok":true}: keeps {"title","body","view"} on this device as
+                                           the draft `update` writes; no request
+  onenote.py update <id> <file|->       -> writes the staged draft to the page, for the editor saving
+                                           from {"view"}, with {"resolution"?}:
+                                           {"ok":true,"title","body","view","merged","nextSaveAfter"}
   onenote.py create <sectionId> <file>  -> {"ok":true,"page":{...}}: an empty page, titled by {"title"}
   onenote.py delete <id>                -> {"ok":true}
   onenote.py create-section <notebookId|groupId> <file|->  -> {"ok":true,"section":{...}}
@@ -36,12 +44,15 @@
   onenote.py search-step <file|->      -> index one due page, with {"preferredSections":[...]}
   onenote.py search <file|->           -> local matches for {"query":"..."}
   onenote.py clear-search <session>    -> clear text belonging to that sign-in
-  onenote.py clear-cache                -> {"ok":true}: forget the listing, the section order and the change cursor
+  onenote.py clear-cache                -> {"ok":true}: forget the listing, the section order, the changes
+                                           OneDrive reported and the pages kept on this device
+  onenote.py usage                      -> {"<rate key>": {"<hour>": {"<command>": requests}}}: where each
+                                           budget went, by the hour (UTC) and the command that spent it
 """
 import html as _html
 import contextlib
 import fcntl
-import json, os, re, sys, time, urllib.parse, uuid
+import json, os, re, shutil, sys, time, urllib.parse, uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "services", "microsoft"))
@@ -92,13 +103,22 @@ ONENOTE_AUDIO_DIR = os.path.join(CACHE_DIR, "note-note-onenote-audio")
 # The list levels the last reads restored from OneNote's native objects,
 # with the Graph HTML each was read for (read_list_levels).
 ONENOTE_LEVELS = os.path.join(CACHE_DIR, "note-note-onenote-levels.json")
-# Where OneDrive's record of changed section files continues (cmd_changes).
+# What OneDrive has said of each section's changes (section_changes.Ledger).
 ONENOTE_CHANGES = os.path.join(CACHE_DIR, "note-note-onenote-changes.json")
+# The pages last read from OneNote or saved to it (kept_page).
+ONENOTE_PAGES_DIR = os.path.join(CACHE_DIR, "note-note-onenote-pages")
+MAX_KEPT_PAGES = 500
+MAX_KEPT_PAGES_BYTES = 64 * 1024 * 1024
+MAX_KEPT_PAGE = 4 * 1024 * 1024   # one kept page; a larger one is read from OneNote each time
+# Seconds a page just read stands for the page OneNote holds, whatever
+# OneDrive says: a reload that follows a check does not read it twice.
+RECENT_READ = 30
 MAX_REMEMBERED_LEVELS = 4   # pages: the page check reads the open one
 # This provider's limits: what it will read from Graph and keep around.
 MAX_SECTIONS = 500
 INVENTORY_VERSION = 3   # invalidates an inventory from before section groups were listed
-PAGE_METADATA_VERSION = 1
+PAGE_METADATA_VERSION = 2   # a list from before pages carried their web address is fetched again once open
+MAX_WEB_URL = 2048
 # Seconds after this app wrote a section's page order before any refresh
 # lists the section again. Graph shows a written order a few seconds after
 # OneNote takes it, and a listing any sooner could bring the old order back;
@@ -120,6 +140,14 @@ MAX_AUDIO_CACHE_FILES = 100
 MAX_UPLOAD = 3 * 1024 * 1024      # one uploaded image or recording
 MAX_UPLOAD_TOTAL = 3.5 * 1024 * 1024
 MAX_UPLOAD_PARTS = 4
+
+
+def budgets():
+    """Every budget a OneNote command can spend from, as (rate key, windows):
+    OneNote's API, OneDrive's, and the web revision service's."""
+    return ((msgraph.settings.rate_key, msgraph.settings.rate_windows),
+            (msgraph.settings.files_rate_key, msgraph.settings.files_rate_windows),
+            (onenote_web.RATE_KEY, onenote_web.RATE_WINDOWS))
 
 
 # ---------------------------------------------------------------- OneNote
@@ -214,6 +242,23 @@ def page_content_url(page_id):
     return url or resource_url("pages", page_id) + "/content"
 
 
+def page_web_url(page):
+    """The address OneNote on the web opens the page at, from its links, or
+    "". It is remote content the user's browser is sent to, with no
+    credential of this app's: an https address of bounded length, as a link
+    in a note is."""
+    links = page.get("links")
+    link = links.get("oneNoteWebUrl") if isinstance(links, dict) else None
+    url = link.get("href") if isinstance(link, dict) else None
+    if not isinstance(url, str) or len(url) > MAX_WEB_URL:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return ""
+    return url if parsed.scheme == "https" and parsed.hostname else ""
+
+
 def page_record(page, section):
     result = {"id": page["id"], "title": page.get("title", "") or "",
               "sectionId": section["id"], "modified": page.get("lastModifiedDateTime", "")}
@@ -224,6 +269,9 @@ def page_record(page, section):
     client_id = revision_objects.client_guid(page)
     if client_id:
         result["clientId"] = client_id
+    web_url = page_web_url(page)
+    if web_url:
+        result["webUrl"] = web_url
     endpoint = notebook_inventory.graph_url(page.get("self"))
     if not endpoint:
         section_url = notebook_inventory.graph_url(section.get("pagesUrl"))
@@ -308,15 +356,21 @@ def invalidate_page_lists(cache, section_id=None):
 
 
 @contextlib.contextmanager
-def listing_lock():
-    """Serialise cache updates, never network requests."""
-    os.makedirs(os.path.dirname(ONENOTE_CACHE), mode=0o700, exist_ok=True)
-    fd = os.open(ONENOTE_CACHE + ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+def file_lock(path):
+    """Hold `path`'s lock: for a read-modify-write of that file, never
+    across a network request."""
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:
         os.close(fd)
+
+
+def listing_lock():
+    """Serialise cache updates, never network requests."""
+    return file_lock(ONENOTE_CACHE)
 
 
 def load_order():
@@ -409,29 +463,120 @@ def files_read_granted():
         return False
 
 
-def cmd_changes():
-    """Which sections' files changed since the last round, from OneDrive
-    (section_changes.py): {"tracked": [ids], "changed": [ids]}. A section
-    not tracked - in a notebook shared with the account, or without OneDrive
-    consent - is polled as before. A round is optional work: it leaves notes
-    their share of the budget, a pause answers deferred, and a failure is
-    not run again, since the next minute's round is its retry."""
+def read_ledger():
+    """The change ledger as it stands, to be asked and not changed."""
+    return section_changes.Ledger(msgraph.load_for_session(ONENOTE_CHANGES, {}), time.time())
+
+
+@contextlib.contextmanager
+def change_ledger():
+    """The change ledger under its lock, written back as the body ends."""
+    with file_lock(ONENOTE_CHANGES):
+        ledger = read_ledger()
+        yield ledger
+        msgraph.save_for_session(ONENOTE_CHANGES, ledger.state)
+
+
+def followed_in_own_drive(section_id):
+    """How OneDrive can say when the section changes: True when its file is
+    in the account's own drive, False when it is in another account's, None
+    when neither - without OneDrive consent, or outside a personal notebook
+    - and nothing follows it."""
     cache = load_listing() or {}
-    tracked = section_changes.tracked(cache.get("notebooks", []), cache.get("sections", []))
-    if not tracked or not files_read_granted():
-        out({"tracked": [], "changed": []})
+    notebooks, sections = cache.get("notebooks", []), cache.get("sections", [])
+    if not section_id or not files_read_granted():
+        return None
+    if section_id in section_changes.tracked(notebooks, sections):
+        return True
+    if section_id in section_changes.watchable(notebooks, sections):
+        return False
+    return None
+
+
+def follow_changes(section_id=""):
+    """Bring the change ledger up to now: a round of the account's own
+    drive, then a look at `section_id`'s file when that is in another
+    account's. Each request is made outside the ledger's lock, and the round
+    is recorded before the look, which may fail on its own."""
+    if not files_read_granted():
         return
-    saved = msgraph.load_for_session(ONENOTE_CHANGES, {})
+    cache = load_listing() or {}
+    own = section_changes.tracked(cache.get("notebooks", []), cache.get("sections", []))
+    if own:
+        result = section_changes.read(graph, read_ledger().cursor, own)
+        with change_ledger() as ledger:
+            ledger.record_round(time.time(), own, result)
+            ledger.keep(own)
+    if followed_in_own_drive(section_id) is False:
+        seen = section_changes.marker(graph, section_id)
+        with change_ledger() as ledger:
+            if seen is None:
+                ledger.forget(section_id)
+            else:
+                ledger.record_marker(time.time(), section_id, seen)
+            ledger.keep(own)
+
+
+@contextlib.contextmanager
+def writing(section_id):
+    """Around this app's own write to a page of the section: the ledger is
+    told as it starts and as it ends, so the change OneDrive then reports is
+    known for the write's own (section_changes.Ledger). A section nothing
+    follows has no reports to explain. Keeping the ledger cannot fail a
+    save: a write it missed only costs the checks it would have spared."""
+    def record():
+        if not section_id or followed_in_own_drive(section_id) is None:
+            return
+        try:
+            with change_ledger() as ledger:
+                ledger.record_write(time.time(), section_id)
+        except OSError:
+            pass
+
+    record()
+    try:
+        yield
+    finally:
+        record()
+
+
+def read_from_onenote(page_id, read_at):
+    """Tell the ledger the page was read from OneNote at `read_at`: the
+    check a write of this app left owed on its section is made by a read
+    (section_changes.Ledger). Keeping the ledger cannot fail the read."""
+    section_id = cached_resource("pages", page_id).get("sectionId", "")
+    if not section_id:
+        return
+    try:
+        with change_ledger() as ledger:
+            ledger.record_read(read_at, section_id)
+    except OSError:
+        pass
+
+
+def cmd_changes(section_id="", page_id=""):
+    """One round of what OneDrive says changed, and whether the open page,
+    `page_id` in `section_id`, is due a check: {"check": bool}. The page
+    kept here says when OneNote held what is on screen. A section nothing
+    follows - in a work or school notebook, or without OneDrive consent - is
+    due every time, as before. A round is optional work: it leaves notes
+    their share of the budget, a pause answers deferred, and a failure is
+    not run again, since the next minute's round is its retry. The provider
+    checks the page after either."""
     try:
         with msgraph.background_requests():
-            changed, cursor = section_changes.read(graph, saved.get("cursor"), tracked)
+            follow_changes(section_id)
     except (ratelimit.Deferred, ratelimit.Throttled) as paused:
         out({"deferred": True, "retryAfter": paused.retry_after})
         return
     except msgraph.GraphError as error:
         fail(str(error))
-    msgraph.save_for_session(ONENOTE_CHANGES, {"cursor": cursor})
-    out({"tracked": tracked, "changed": changed})
+    own = followed_in_own_drive(section_id)
+    if own is None:
+        out({"check": True})
+        return
+    kept = kept_page(page_id) if page_id else None
+    out({"check": read_ledger().check_due(time.time(), section_id, own, kept["readAt"] if kept else None)})
 
 
 def order_matches(order):
@@ -899,10 +1044,12 @@ class FetchBudget:
         self.requests = requests
         self.deadline = 0.0      # monotonic; 0 until a command starts it
         self.used = 0
+        self.missed = 0          # resources asked for and not fetched
 
     def start(self):
         self.deadline = time.monotonic() + self.seconds
         self.used = 0
+        self.missed = 0
 
     def spent(self):
         return self.used >= self.requests or bool(self.deadline and time.monotonic() > self.deadline)
@@ -1205,7 +1352,7 @@ def fetch_page_resource(src, max_bytes, budget):
 
     Nothing from the document is handed to Qt as an authenticated remote URL.
     """
-    if not image_allowed(src) or budget.spent():
+    if not image_allowed(src):
         return None
     # A resource is a Graph request like any other and is paced like one:
     # forty of them is what a picture-heavy page costs, and that is most of
@@ -1213,8 +1360,10 @@ def fetch_page_resource(src, max_bytes, budget):
     # all the same — an image shows its alt text, a recording its
     # unavailable player — and opens the page read-only, so no save writes
     # it back without the picture (Converter.inline, cmd_onenote_update).
-    data = msgraph.download(src, max_bytes, budget.until())
-    if data is not None:
+    data = None if budget.spent() else msgraph.download(src, max_bytes, budget.until())
+    if data is None:
+        budget.missed += 1
+    else:
         budget.used += 1
     return data
 
@@ -1273,7 +1422,7 @@ def restore_list_indents(page_id, source):
 def read_list_levels(page_id, source, reuse):
     """`source` with its native list levels restored, and the revision they
     were read from. With `reuse`, the levels the last read restored serve
-    while Graph's HTML is the same, so the page check, every minute, costs
+    while Graph's HTML is the same, so a check of the open page costs
     no revision read. A load and a save read them again."""
     digest, key = fingerprint(source), fingerprint(page_id)
     remembered = load_json(ONENOTE_LEVELS, {})
@@ -1292,7 +1441,12 @@ def read_page(page_id, check=False):
     """The page as a note, its HTML, and the native revision its list levels
     were read from ("" when none were). Its images are fetched into the
     cache. Its recordings are not: each is named by its Graph resource and
-    fetched when someone plays it (cmd_onenote_recording)."""
+    fetched when someone plays it (cmd_onenote_recording).
+
+    The note is the page as Graph returned it: whether its notebook lets
+    this account write is said where the page is answered (shown). `partial`
+    is set when a picture or the list levels could not be fetched this
+    time: the page then reads as read-only until a read gets them."""
     _image_budget.start()
     ticket = search_ticket(page_id)
     url = page_content_url(page_id) + "?includeIDs=true"
@@ -1322,27 +1476,204 @@ def read_page(page_id, check=False):
     if unread:
         result["editable"] = False
         result["reason"] = "OneNote did not return this page's list levels (%s), so it is read-only for now." % unread
-    if resource_read_only("pages", page_id):
-        result["editable"] = False
-        result["reason"] = READ_ONLY_REASON
+    result["partial"] = bool(unread) or _image_budget.missed > 0
     return result, html, revision
 
 
-def cmd_onenote_page(page_id, check=False):
-    with msgraph.background_requests() if check else contextlib.nullcontext(), merge_store(page_id) as journal:
-        # Recovery does not depend on the account's page service being online.
-        if not check:
-            recovered = journal.recover()
-            if recovered is not None:
-                read_only = resource_read_only("pages", page_id)
-                out(dict(recovered, editable=not read_only, markdown=True,
-                         reason=READ_ONLY_REASON if read_only else ""))
-                return
-        remote = read_page(page_id, check)[0]
-        if check:
-            journal.check_remote(remote)
-        result = normalize_note(remote) if check else journal.open(remote)
-        out(dict(result, editable=remote["editable"], markdown=True, reason=remote.get("reason", "")))
+# ---------------------------------------------------------------- pages kept
+#
+# A page read from OneNote, or saved to it, is kept on this device, so
+# opening it again asks OneNote nothing while OneDrive can vouch that its
+# section has not changed since (section_changes.Ledger): that is every
+# page of a quiet section, across restarts. A kept page is the account's own
+# (msgraph.save_for_session) and is bounded like every cache here.
+
+def kept_page_path(page_id):
+    return os.path.join(ONENOTE_PAGES_DIR, fingerprint(page_id) + ".json")
+
+
+def shown_files(body):
+    """The local files a note's pictures are shown from."""
+    urls = []
+
+    def image_ref(url, alt):
+        urls.append(url)
+        return url, 0
+
+    onenote_md.markdown_to_onenote_html(body, image_ref, lambda url, title, identifier="": "")
+    return [file_path_of(url) for url in urls if url.startswith("file://")]
+
+
+def kept_page(page_id):
+    """The page as last read from OneNote or saved to it: {"title", "body",
+    "editable", "reason", "readAt", "modified"} - when OneNote held it, and
+    its listed timestamp then - or None when none is kept that can be shown.
+    One whose pictures have left the image cache cannot: the note would show
+    them broken, and could not be saved. Nor is one read at a time ahead of
+    the clock, which was set back since: nothing says how old it is."""
+    entry = msgraph.load_for_session(kept_page_path(page_id), None, MAX_KEPT_PAGE)
+    if (not entry or entry.get("page") != page_id
+            or not all(isinstance(entry.get(field), str) for field in ("title", "body", "reason", "modified"))
+            or type(entry.get("editable")) is not bool
+            or not section_changes.is_time(entry.get("readAt"), time.time())):
+        return None
+    if not all(os.path.isfile(path) for path in shown_files(entry["body"])):
+        return None
+    return entry
+
+
+def keep_page(page_id, note, read_at):
+    """Keep `note` as the page OneNote held at `read_at`: when it was read,
+    or when the read a save merged with was made. Keeping a page cannot fail
+    the read or the save it follows: a page that could not be kept takes the
+    one kept before with it, which is no longer the page."""
+    entry = {"page": page_id, "title": note["title"], "body": note["body"], "editable": note["editable"],
+             "reason": note.get("reason") or "", "readAt": read_at,
+             "modified": cached_resource("pages", page_id).get("modified", "")}
+    path = kept_page_path(page_id)
+    try:
+        msgraph.save_for_session(path, entry)
+        if os.path.getsize(path) > MAX_KEPT_PAGE:
+            os.remove(path)              # more than kept_page reads back
+        prune_resource_cache(ONENOTE_PAGES_DIR, MAX_KEPT_PAGES_BYTES, MAX_KEPT_PAGES)
+    except OSError:
+        forget_kept_page(page_id)
+
+
+def forget_kept_page(page_id):
+    try:
+        os.remove(kept_page_path(page_id))
+    except OSError:
+        pass
+
+
+def keep_read(page_id, remote, read_at):
+    """Keep the page just read from OneNote. A partial read is not kept, and
+    takes the page kept before with it: that one is no longer known to be
+    the page, and showing it again would undo what this read just showed."""
+    if remote["partial"]:
+        forget_kept_page(page_id)
+    else:
+        keep_page(page_id, remote, read_at)
+
+
+def kept_page_standing(page_id, entry):
+    """How a kept page stands against the page OneNote holds, without a
+    request: True when it is known to be that page, False when it is known
+    or likely not to be, None when OneDrive has not been asked lately and a
+    look at it would say (follow_changes).
+
+    A page just read is that page. Past that, OneDrive's word on its section
+    decides, when anything follows the section. When nothing does, the
+    page's listed timestamp is all there is, as it was before pages were
+    kept: Graph does not always move it, and the minute's check of the open
+    page corrects what it misses (Provider.qml, poll). Where OneDrive
+    decides, the timestamp is not asked: this app's own save moves it too,
+    and the kept page is that save's note."""
+    page = cached_resource("pages", page_id)
+    now = time.time()
+    if now - entry["readAt"] < RECENT_READ:
+        return True
+    if not page:
+        return False                     # not listed: nothing says it is unchanged
+    section_id = page.get("sectionId", "")
+    own = followed_in_own_drive(section_id)
+    if own is None:
+        return entry["modified"] == page.get("modified", "")
+    ledger = read_ledger()
+    if not ledger.current(now, section_id, own):
+        return None
+    return ledger.unchanged_since(section_id, entry["readAt"])
+
+
+def vouched_page(page_id):
+    """The kept page, when it is known to be the page OneNote holds; None
+    when the page has to be read. A ledger that has not looked lately is
+    brought up to now first: that is asked of OneDrive, and spares OneNote
+    the page. A look that fails, that OneDrive's own budget puts off, or
+    that the ledger could not keep, leaves the page to be read: a page
+    opens whatever OneDrive answers."""
+    entry = kept_page(page_id)
+    if entry is None:
+        return None
+    standing = kept_page_standing(page_id, entry)
+    if standing is None:
+        try:
+            follow_changes(cached_resource("pages", page_id).get("sectionId", ""))
+        except (msgraph.GraphError, ratelimit.Throttled, OSError):
+            return None
+        standing = kept_page_standing(page_id, entry)
+    return entry if standing else None
+
+
+def shown(page_id, note, source):
+    """A page's answer: `note`, as the journal or a check gives it, editable
+    as the page `source` reads and as its notebook lets this account."""
+    read_only = resource_read_only("pages", page_id)
+    return dict(note, markdown=True, editable=source["editable"] and not read_only,
+                reason=READ_ONLY_REASON if read_only else source.get("reason") or "")
+
+
+def recovered_page(page_id, journal):
+    """The answer for a page with a draft to recover, or None. Recovery does
+    not depend on the account's page service being online."""
+    recovered = journal.recover()
+    return None if recovered is None else shown(page_id, recovered, {"editable": True})
+
+
+def cmd_onenote_page(page_id):
+    """Open the page: a draft to recover, else the page OneNote holds - the
+    kept one when OneDrive vouches for it, read from OneNote otherwise."""
+    with merge_store(page_id) as journal:
+        recovered = recovered_page(page_id, journal)
+        if recovered is not None:
+            out(recovered)
+            return
+        kept = vouched_page(page_id)
+        if kept is not None:
+            out(shown(page_id, journal.open(kept), kept))
+            return
+        read_at = time.time()
+        remote = read_page(page_id)[0]
+        opened = journal.open(remote)
+        keep_read(page_id, remote, read_at)
+        read_from_onenote(page_id, read_at)
+        out(shown(page_id, opened, remote))
+
+
+def cmd_onenote_page_cached(page_id):
+    """Open the page from this device alone, no request: a draft to recover,
+    else the kept page, with `current` saying whether it is known to be the
+    page OneNote holds. The provider shows it at once and, unless it is
+    current, opens the page again through its lane to find out
+    (Provider.qml, load). {"miss": true} when no page is kept."""
+    with merge_store(page_id) as journal:
+        recovered = recovered_page(page_id, journal)
+        if recovered is not None:
+            out(dict(recovered, current=True))
+            return
+        kept = kept_page(page_id)
+        if kept is None:
+            out({"miss": True})
+            return
+        out(dict(shown(page_id, journal.open(kept), kept), current=kept_page_standing(page_id, kept) is True))
+
+
+def cmd_onenote_page_check(page_id):
+    """Read the open page from OneNote again, as optional work, and answer
+    it without a view: the provider compares it with the note on screen. A
+    page read moments ago is answered as it was."""
+    with msgraph.background_requests(), merge_store(page_id) as journal:
+        kept = kept_page(page_id)
+        if kept is not None and time.time() - kept["readAt"] < RECENT_READ:
+            out(shown(page_id, normalize_note(kept), kept))
+            return
+        read_at = time.time()
+        remote = read_page(page_id, check=True)[0]
+        journal.check_remote(remote)
+        keep_read(page_id, remote, read_at)
+        read_from_onenote(page_id, read_at)
+        out(shown(page_id, normalize_note(remote), remote))
 
 
 def cmd_onenote_recording(src, title):
@@ -1689,7 +2020,13 @@ def refuse_unkept_formatting(payload):
              % " or ".join(lost))
 
 
-def cmd_onenote_update(page_id, path):
+def cmd_onenote_stage(page_id, path):
+    """Keep the editor's text on this device, as the draft the next `update`
+    writes to the page: no request, so it is kept whatever OneNote's budget,
+    waiting only for a save of the same page that is being written, and a
+    restart recovers it (cmd_onenote_page). It is the only
+    command that stages a draft, so a later `update` can only ever write the
+    newest text the editor handed over."""
     require_writable("pages", page_id)
     payload = read_payload(path)
     if not isinstance(payload, dict):
@@ -1697,6 +2034,36 @@ def cmd_onenote_update(page_id, path):
     refuse_unkept_formatting(payload)
     with merge_store(page_id) as journal:
         journal.stage(payload.get("view", ""), payload)
+    out({"ok": True})
+
+
+def next_save_after():
+    """Seconds the next save should wait after this one, for every budget
+    this save spent from to last (ratelimit.spacing): 0 while there is
+    plenty. The provider holds its next save that long (Provider.qml). A
+    save costs what this one asked of each budget, less the pictures and
+    recordings it fetched: the next save finds those cached."""
+    fetched = {msgraph.settings.rate_key: _image_budget.used + _recording_budget.used}
+    return max(ratelimit.spacing(key, windows, ratelimit.spent(key) - fetched.get(key, 0))
+               for key, windows in budgets())
+
+
+def cmd_onenote_update(page_id, path):
+    """Write the staged draft to the page (cmd_onenote_stage)."""
+    require_writable("pages", page_id)
+    payload = read_payload(path)
+    if not isinstance(payload, dict):
+        fail("cannot read payload")
+    with merge_store(page_id) as journal:
+        local = journal.staged()
+        if local is None:
+            # An earlier save started before this draft was staged and wrote
+            # it. The page holds that save's merge, which the editor has not
+            # seen: `merged` has the host show it.
+            out(dict(journal.committed(payload.get("view", "")), ok=True, merged=True,
+                     nextSaveAfter=next_save_after()))
+            return
+        read_at = time.time()
         remote, current, revision = read_page(page_id)
         if not remote["editable"]:
             fail(remote.get("reason") or "this page now contains content that cannot be saved safely — your draft was kept")
@@ -1708,27 +2075,37 @@ def cmd_onenote_update(page_id, path):
         note = merged["note"]
         if normalize_note(note) != note:
             fail("the merged formatting needs review before saving — your draft was kept")
-        write_body(page_id, note, remote, current, revision)
-        if note["title"] != remote["title"]:
-            # The body is on the page. Record that before the title request,
-            # which can fail or be throttled into a rerun of this job: the
-            # title's intent stays staged, and the rerun merges against the
-            # body this save wrote instead of inserting it again, behind the
-            # journal's guard against a read that predates this write.
-            journal.commit(dict(note, title=remote["title"]), accepted_fields=("body",))
-            warning = write_title(page_id, note["title"])
-            if warning:
-                # Some older pages refuse every title write
-                # (docs/engine-notes.md): the body is saved, and the page
-                # keeps its own title. The draft gives the title up, so the
-                # page opens as OneNote has it, and a title typed again is
-                # asked for again.
-                saved = journal.withdraw()
-                out(dict(saved, ok=True, merged=True, warning=warning))
-                return
+        retitled = note["title"] != remote["title"]
+        warning = ""
+        # The kept page is the page from before this save, and OneDrive's
+        # report of the write will not say so (writing): it goes before the
+        # first write, and the saved note is kept once the save is whole.
+        forget_kept_page(page_id)
+        with writing(cached_resource("pages", page_id).get("sectionId", "")):
+            write_body(page_id, note, remote, current, revision)
+            if retitled:
+                # The body is on the page. Record that before the title
+                # request, which can fail or be throttled into a rerun of
+                # this job: the title's intent stays staged, and the rerun
+                # merges against the body this save wrote instead of
+                # inserting it again, behind the journal's guard against a
+                # read that predates this write.
+                journal.commit(dict(note, title=remote["title"]), accepted_fields=("body",))
+                warning = write_title(page_id, note["title"])
+        if warning:
+            # Some older pages refuse every title write
+            # (docs/engine-notes.md): the body is saved, and the page keeps
+            # its own title. The draft gives the title up, so the page opens
+            # as OneNote has it, and a title typed again is asked for again.
+            saved = journal.withdraw()
+            keep_page(page_id, dict(saved, editable=True), read_at)
+            out(dict(saved, ok=True, merged=True, warning=warning, nextSaveAfter=next_save_after()))
+            return
+        if retitled:
             remember_title(page_id, note["title"])
         saved = journal.commit(note)
-        out(dict(saved, ok=True, merged=normalize_note(payload) != snapshot(saved)))
+        keep_page(page_id, dict(saved, editable=True), read_at)
+        out(dict(saved, ok=True, merged=local != snapshot(saved), nextSaveAfter=next_save_after()))
 
 
 def remember_title(page_id, title):
@@ -1765,8 +2142,9 @@ def cmd_onenote_create(section_id, path):
     # already have made; re-running would leave the user with two or three.
     section = cached_resource("sections", section_id)
     endpoint = notebook_inventory.graph_url(section.get("pagesUrl")) or resource_url("sections", section_id) + "/pages"
-    status, res = graph_raw("POST", endpoint, html.encode(), "application/xhtml+xml",
-                            max_bytes=MAX_PAGE_HTML, retry_policy=msgraph.RetryPolicy.NEVER)
+    with writing(section_id):
+        status, res = graph_raw("POST", endpoint, html.encode(), "application/xhtml+xml",
+                                max_bytes=MAX_PAGE_HTML, retry_policy=msgraph.RetryPolicy.NEVER)
     if status not in (200, 201):
         try:
             fail(graph_err(json.loads(res), status))
@@ -1797,6 +2175,7 @@ def cmd_onenote_create(section_id, path):
         pass
     with merge_store(page["id"]) as journal:
         note = journal.open({"title": page["title"], "body": ""})
+    keep_page(page["id"], dict(note, editable=True), time.time())
     out({"ok": True, "page": page, "note": note, "pageListSerial": c["pageListSerial"]})
 
 
@@ -1901,13 +2280,14 @@ def take_sections(c, section_ids):
 
 
 def discard_pages(pages):
-    """Takes pages that are gone out of the search index, and their merge
-    journals with them."""
+    """Takes pages that are gone out of the search index and off this
+    device, and their merge journals with them."""
     for page_id in pages:
         try:
             content_index().remove(page_id)
         except (OSError, ValueError):
             pass
+        forget_kept_page(page_id)
         with merge_store(page_id) as journal:
             journal.discard()
 
@@ -1995,7 +2375,8 @@ def cmd_onenote_rename_section(section_id, path):
         return
     except onenote_web.WebError as error:
         fail(str(error))
-    status, res = graph("PATCH", item, {"name": name + ".one"}, retry_policy=msgraph.RetryPolicy.NEVER)
+    with writing(section_id):
+        status, res = graph("PATCH", item, {"name": name + ".one"}, retry_policy=msgraph.RetryPolicy.NEVER)
     if status == 409:
         fail("This notebook already has a section called “%s”" % name)
     if status != 200:
@@ -2091,7 +2472,8 @@ def cmd_onenote_delete_group(group_id):
 def cmd_onenote_delete(page_id):
     require_writable("pages", page_id)
     with merge_store(page_id) as journal:
-        status, res = graph_raw("DELETE", resource_url("pages", page_id), max_bytes=MAX_PAGE_HTML)
+        with writing(cached_resource("pages", page_id).get("sectionId", "")):
+            status, res = graph_raw("DELETE", resource_url("pages", page_id), max_bytes=MAX_PAGE_HTML)
         if status not in (204, 200, 404):
             try:
                 fail(graph_err(json.loads(res), status))
@@ -2107,6 +2489,7 @@ def cmd_onenote_delete(page_id):
             content_index().remove(page_id)
         except (OSError, ValueError):
             pass
+        forget_kept_page(page_id)
         journal.discard()
     out({"ok": True, "pageListSerial": c["pageListSerial"]})
 
@@ -2128,10 +2511,7 @@ def cmd_reorder_pages(payload_path):
     # room beyond the share background work leaves for notes, and fails
     # rather than wait for it. Once started it runs to its end, so a write
     # is never cut off between the reads around it.
-    budgets = ((msgraph.settings.rate_key, msgraph.settings.rate_windows),
-               (msgraph.settings.files_rate_key, msgraph.settings.files_rate_windows),
-               (onenote_web.RATE_KEY, onenote_web.RATE_WINDOWS))
-    if any(ratelimit.background_delay(key, windows) > 0 for key, windows in budgets):
+    if any(ratelimit.background_delay(key, windows) > 0 for key, windows in budgets()):
         fail("The order was not saved — OneNote's requests are kept for notes right now")
     require_revision_access("sections", section_id, "Page ordering is available only in personal notebooks you can edit",
                             "Sign in to OneNote again to allow page ordering")
@@ -2142,7 +2522,8 @@ def cmd_reorder_pages(payload_path):
     # From this point a revision might commit. Neither a follow-up throttle
     # nor a lost response may tell the host to replay this whole command.
     try:
-        arranged = page_order.reorder(session, fresh["pages"], expected, wanted)
+        with writing(section_id):
+            arranged = page_order.reorder(session, fresh["pages"], expected, wanted)
     except Exception as error:
         # Whatever ended the command, the revision may have committed, so
         # the cached order is no longer known and the section is listed
@@ -2171,8 +2552,21 @@ def cmd_reorder_pages(payload_path):
     out(dict(answer, ok=True))
 
 
+def cmd_usage():
+    """Where each budget went: the requests every hour of the last two days
+    was admitted for, under the command that asked (ratelimit.usage)."""
+    def hours(key):
+        spent = ratelimit.usage(key)
+        return {time.strftime("%Y-%m-%dT%H:00Z", time.gmtime(hour)): spent[hour] for hour in sorted(spent)}
+
+    out({key: hours(key) for key, _ in budgets()})
+
+
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else ""
+    # A run's requests are counted under its command (cmd_usage): the page
+    # check apart from a page being opened, which it outnumbers.
+    ratelimit.doing("check" if cmd == "page" and "--check" in argv[3:] else cmd)
     if cmd == "list":
         age = 0
         if "--max-age" in argv:
@@ -2187,12 +2581,18 @@ def main(argv):
         cmd_section_order()
     elif cmd == "reorder-pages" and len(argv) >= 3:
         cmd_reorder_pages(argv[2])
+    elif cmd == "page" and len(argv) >= 3 and "--cached" in argv[3:]:
+        cmd_onenote_page_cached(argv[2])
+    elif cmd == "page" and len(argv) >= 3 and "--check" in argv[3:]:
+        cmd_onenote_page_check(argv[2])
     elif cmd == "page" and len(argv) >= 3:
-        cmd_onenote_page(argv[2], "--check" in argv[3:])
+        cmd_onenote_page(argv[2])
     elif cmd == "changes":
-        cmd_changes()
+        cmd_changes(*argv[2:4])
     elif cmd == "recording" and len(argv) >= 4:
         cmd_onenote_recording(argv[2], argv[3])
+    elif cmd == "stage" and len(argv) >= 4:
+        cmd_onenote_stage(argv[2], argv[3])
     elif cmd == "update" and len(argv) >= 4:
         cmd_onenote_update(argv[2], argv[3])
     elif cmd == "create" and len(argv) >= 4:
@@ -2226,7 +2626,10 @@ def main(argv):
                 os.remove(path)
             except OSError:
                 pass
+        shutil.rmtree(ONENOTE_PAGES_DIR, ignore_errors=True)
         out({"ok": True})
+    elif cmd == "usage":
+        cmd_usage()
     else:
         fail("usage: onenote.py <command> — the commands are listed at the head of onenote.py", 2)
 

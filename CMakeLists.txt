@@ -123,6 +123,8 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/plugins/org.note-note.onenote/list_edits_selftest.py)
     add_test(NAME onenote-changes COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/plugins/org.note-note.onenote/changes_selftest.py)
+    add_test(NAME onenote-kept-pages COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/plugins/org.note-note.onenote/kept_pages_selftest.py)
     add_test(NAME onenote-audio COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/plugins/org.note-note.onenote/audio_selftest.py)
     if(Qt6Multimedia_FOUND)

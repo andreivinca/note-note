@@ -11,6 +11,11 @@ import time
 import unittest
 from unittest.mock import patch
 
+# Private state and cache, set before the provider is imported: no test reads
+# or writes the user's own.
+WORK = tempfile.TemporaryDirectory(prefix="note-note-onenote-search-")
+os.environ["NOTE_NOTE_STATE_DIR"] = WORK.name + "/state"
+os.environ["NOTE_NOTE_CACHE_DIR"] = WORK.name + "/cache"
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "lib"))
 sys.path.insert(0, str(HERE))
@@ -312,6 +317,7 @@ class ProviderTests(unittest.TestCase):
                 '<p id="p:last">phone addition</p></div></body></html>')
         with patch.object(onenote, "patch_page", return_value=(204, "")) as write, \
                 patch.object(onenote, "graph_raw", return_value=(200, html)) as read:
+            onenote.cmd_onenote_stage("p1", "-")
             onenote.cmd_onenote_update("p1", "-")
         self.assertTrue(self.out.call_args.args[0]["ok"])
         self.assertEqual(read.call_count, 1, "search must reuse the save's required fresh read")
@@ -330,6 +336,7 @@ class ProviderTests(unittest.TestCase):
         html = '<html><head><title>same</title></head><body><p id="p:one">remote conflict</p></body></html>'
         with patch.object(onenote, "patch_page", side_effect=AssertionError("conflict must not write")), \
                 patch.object(onenote, "graph_raw", return_value=(200, html)):
+            onenote.cmd_onenote_stage("p1", "-")
             onenote.cmd_onenote_update("p1", "-")
         self.assertIsNotNone(self.out.call_args.args[0]["conflict"])
         self.assertEqual(self.index.search("remote conflict")["ids"], ["p1"])

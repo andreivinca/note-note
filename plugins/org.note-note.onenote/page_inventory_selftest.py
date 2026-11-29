@@ -12,6 +12,11 @@ import time
 import unittest
 from unittest.mock import patch
 
+# Private state and cache, set before the provider is imported: no test reads
+# or writes the user's own.
+WORK = tempfile.TemporaryDirectory(prefix="note-note-onenote-pages-")
+os.environ["NOTE_NOTE_STATE_DIR"] = WORK.name + "/state"
+os.environ["NOTE_NOTE_CACHE_DIR"] = WORK.name + "/cache"
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import onenote  # noqa: E402
@@ -109,7 +114,7 @@ class ListingTests(unittest.TestCase):
         self.save()
         key = onenote.msgraph.settings.rate_key
         now = time.time()
-        onenote.ratelimit._save(key, {"stamps": [now - 120] * 330, "holders": [], "cooldownUntil": 0})
+        onenote.ratelimit._save(key, {"stamps": [now - 120] * 330, "holders": [], "cooldownUntil": 0, "usage": {}})
 
         def graph(method, url, **kwargs):
             with onenote.ratelimit.slot(key, onenote.msgraph.settings.rate_windows,

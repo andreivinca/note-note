@@ -9,6 +9,12 @@ Microsoft Sticky Notes, OneNote and Notion pages all live in the same list.
 OneNote saves fetch the current page and merge independent edits made on
 other devices. Conflicts pause saving for review, with a private recovery
 draft kept on this device. See [merge behavior and limits](lib/notemerge/README.md).
+What you type in a OneNote page is kept on this device within a couple of
+seconds and written to OneNote soon after: at once while Microsoft's hourly
+request allowance is easy, further apart as it runs down, and the note shows
+**Unsaved** until OneNote has it. A page you opened before opens again from
+this device, without asking OneNote, while OneDrive reports its section
+unchanged. See [OneNote changes](docs/onenote-changes.md).
 
 ![Note Note with notebook tabs, a note list, and an editable document](preview.png)
 
@@ -154,7 +160,8 @@ kind of page over every shortcut the app answers to — read-only.) It opens in 
 or `Ctrl+S` — the page stays open, so a rejected edit is still there to fix.
 The ✕ at its top right, `Esc`, or any notebook tab takes you back. The file
 lives at `~/.config/notenote/config.json` and is pre-filled with every
-setting on first run.
+setting on first run. **About**, last in the menu, shows the version you are
+running.
 
 - `editor.toolbar` — ordered groups of editing-tool IDs. Move IDs between
   the group arrays to rearrange the buttons, or into
@@ -226,7 +233,8 @@ name in a small dialog. Providers supply all of these actions, including creatio
 controls; each is an icon button with its name as the tooltip.
 Lists keep their provider’s note order. Drag local notes to reorder them. Notebook trees keep
 their provider’s hierarchy and order, and show how many notes each holds.
-Right-click a note to delete it. Right-click a section — or a notebook, when
+Right-click a note to delete it; a OneNote page can also be opened in OneNote
+on the web, or its link copied. Right-click a section — or a notebook, when
 notebooks share one tab, or a OneNote section group — to make a section
 inside it, rename it or delete it; a OneNote notebook's row also makes a
 section group. A OneNote section group is renamed and deleted on the same
@@ -234,8 +242,8 @@ terms as its sections, a deleted one going to the OneDrive recycle bin with
 everything in it. OneNote sections are renamed and deleted in personal notebooks you can
 edit; a deleted one goes to the OneDrive recycle bin. Every OneNote section
 also has **Refresh**, which lists its pages again now: otherwise the open
-page's section is listed every minute, and the others only when OneNote
-reports a change. It is greyed out for half a minute after you reorder that
+page's section is listed when OneDrive reports it changed, and the others
+only when OneNote reports a change. It is greyed out for half a minute after you reorder that
 section's pages, while OneNote catches up.
 
 The body is Markdown, rendered live and saved back as Markdown, with a

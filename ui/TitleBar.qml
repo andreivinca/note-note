@@ -50,6 +50,7 @@ Item {
   signal clearRequested()
   signal settingsRequested()
   signal keysRequested()
+  signal aboutRequested()
   signal detachToggled()
   signal providerToggled(string id, bool enabled)
 
@@ -214,9 +215,10 @@ Item {
 
     // Everything you do to note-note rather than to the note in front of you
     // lives behind this one button: detaching the window, the note providers,
-    // the key bindings, the settings page. A row of pills along the bar would
-    // have to grow with each new one, and each would spend the bar's width
-    // saying its own name; the menu spends none until it is asked.
+    // the key bindings, the settings page, what version this is. A row of
+    // pills along the bar would have to grow with each new one, and each
+    // would spend the bar's width saying its own name; the menu spends none
+    // until it is asked.
     ChromeButton {
       id: menuButton
       objectName: "applicationMenu"
@@ -225,7 +227,7 @@ Item {
       anchors.alignWhenCentered: false
       // A tooltip under an open menu is one label too many, and it would
       // stand over the very rows it describes.
-      tooltipText: menu.opened ? "" : "Detach the window, providers, key bindings, settings"
+      tooltipText: menu.opened ? "" : "Detach the window, providers, key bindings, settings, about"
       // Keep the filled selected state while the menu or a settings page is open.
       selected: root.pageOpen || menu.opened
       contentForeground: root.foreground
@@ -279,12 +281,12 @@ Item {
           borderSpec: popupStyle.borderSpec
           radius: popupStyle.radius
         }
-        // Detaching first, as the one reached for often; the settings page
-        // last. Every row as wide as the widest the menu is about to show,
-        // so the hover fill is not ragged — measured against what is on
-        // screen rather than every label that could ever be, so an overlay's
-        // short menu is not held open to the width of the detached one's
-        // longest word.
+        // Detaching first, as the one reached for often; About last, where
+        // a menu keeps it. Every row as wide as the widest the menu is about
+        // to show, so the hover fill is not ragged — measured against what
+        // is on screen rather than every label that could ever be, so an
+        // overlay's short menu is not held open to the width of the detached
+        // one's longest word.
         contentItem: ColumnLayout {
           // Flush, not spaced: a gap between rows makes each read as its own
           // button floating on the card. The hover fill is the only divider
@@ -374,6 +376,18 @@ Item {
             onClicked: {
               menu.close()
               root.settingsRequested()
+            }
+          }
+
+          MenuRow {
+            objectName: "applicationMenu-about"
+            Layout.fillWidth: true
+            icon: "󰋽"
+            label: "About"
+            onEntered: providerMenu.close()
+            onClicked: {
+              menu.close()
+              root.aboutRequested()
             }
           }
         }

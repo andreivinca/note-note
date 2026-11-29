@@ -203,6 +203,61 @@ Item {
     harness.check("hidden indexing obeys the service cooldown", Scheduler.nextRunnable(s, 0, opts) === null)
     harness.check("hidden indexing is cancelled with its owner", Scheduler.cancelOwner(s, indexOwner)[0] === a)
 
+    // A held job waits for the lane's hold, so a newer one of its key replaces it.
+    s = Scheduler.makeState()
+    s.holdUntil = 5000
+    a = Scheduler.enqueue(s, { key: "page:1", mode: "replace", flush: true, held: true }).job
+    b = Scheduler.enqueue(s, { key: "other" }).job
+    harness.check("held: the job waits, and the lane runs what is beside it",
+                  Scheduler.nextRunnable(s, 1000, opts) === b)
+    Scheduler.markRunning(s, b, 1000)
+    harness.check("held: nothing else is due", Scheduler.nextRunnable(s, 1000, opts) === null)
+    harness.check("held: the lane wakes when the hold ends", Scheduler.wakeAt(s, 1000) === 5000)
+    harness.check("held: the lane is not cooling meanwhile", Scheduler.cooling(s, 1000) === false)
+    var newer = Scheduler.enqueue(s, { key: "page:1", mode: "replace", flush: true, held: true })
+    harness.check("held: a newer job of the key replaces it", newer.superseded === a && s.jobs.length === 1)
+    harness.check("held: and runs once the hold ends",
+                  Scheduler.nextRunnable(s, 4999, opts) === null && Scheduler.nextRunnable(s, 5000, opts) === newer.job)
+    // The hold is read when the job could run: one that moved after the job
+    // was queued, as a save in flight answered, is the one it waits for.
+    s.holdUntil = 9000
+    harness.check("held: a hold moved later keeps a queued job waiting",
+                  Scheduler.nextRunnable(s, 5000, opts) === null && Scheduler.wakeAt(s, 5000) === 9000)
+    s.holdUntil = 0
+    harness.check("held: a hold lifted lets it run", Scheduler.nextRunnable(s, 5000, opts) === newer.job)
+    s = Scheduler.makeState()
+    s.holdUntil = 5000
+    a = Scheduler.enqueue(s, { key: "now" }).job
+    harness.check("held: a job not queued as held ignores the hold", Scheduler.nextRunnable(s, 1000, opts) === a)
+    // A hidden window sends nothing newer: the hold ends with it.
+    s = Scheduler.makeState()
+    s.holdUntil = 5000
+    a = Scheduler.enqueue(s, { key: "page:1", mode: "replace", flush: true, held: true }).job
+    dropped = Scheduler.setPaused(s, true)
+    harness.check("held: hiding the window keeps the write", dropped.length === 0 && s.jobs[0] === a)
+    harness.check("held: and sends it at once", Scheduler.nextRunnable(s, 1000, opts) === a)
+    harness.check("held: with nothing left to wake for", Scheduler.wakeAt(s, 1000) === 0)
+    Scheduler.setPaused(s, false)
+    harness.check("held: a window back before it ran holds it again", Scheduler.nextRunnable(s, 1000, opts) === null)
+    // Nor does anything newer come while the host waits for the accepted
+    // writes with the note held still.
+    s = Scheduler.makeState()
+    s.holdUntil = 5000
+    a = Scheduler.enqueue(s, { key: "page:1", mode: "replace", flush: true, held: true }).job
+    harness.check("held: a visible lane holds the write", Scheduler.nextRunnable(s, 1000, opts) === null)
+    s.settling = true
+    harness.check("held: a settling lane sends it at once",
+                  Scheduler.nextRunnable(s, 1000, opts) === a && Scheduler.wakeAt(s, 1000) === 0)
+    s.settling = false
+    harness.check("held: and holds it again once nothing waits", Scheduler.nextRunnable(s, 1000, opts) === null)
+    // A hold is no reason to run through a park.
+    s = Scheduler.makeState()
+    s.holdUntil = 2000
+    a = Scheduler.enqueue(s, { key: "page:1", flush: true, held: true }).job
+    s.cooldownUntil = 9000
+    Scheduler.setPaused(s, true)
+    harness.check("held: a parked lane still runs nothing", Scheduler.nextRunnable(s, 3000, opts) === null)
+
     // A provider going away.
     s = Scheduler.makeState()
     var owner = { name: "provider" }
@@ -227,8 +282,8 @@ Item {
   RequestQueue { id: lonely; domain: "selftest-cancel"; concurrency: 1 }
 
   property var scenarios: [orderAndOnce, replaceThroughTheQueue, dedupeThroughTheQueue,
-                           throttleThroughTheQueue, hidingTheWindow, badCallbacks, cancelThroughTheQueue, cancelByHandle,
-                           repeatedCancel]
+                           throttleThroughTheQueue, hidingTheWindow, holdingAWrite, badCallbacks, cancelThroughTheQueue,
+                           cancelByHandle, repeatedCancel]
   property int at: -1
   function next() {
     harness.at++
@@ -343,6 +398,61 @@ Item {
       harness.check("hidden: a queued write still drains", wrote === true)
       single.paused = false
       harness.next()
+    })
+  }
+
+  // A held write runs when the lane's hold ends, or as soon as the window hides.
+  function holdingAWrite() {
+    var log = []
+    function save(name, key) {
+      single.enqueue({ key: key, mode: "replace", flush: true, held: true },
+        function(ctx) { log.push("start:" + name); ctx.done({}) },
+        function(result, info) { log.push((info.superseded ? "superseded:" : "settled:") + name) })
+    }
+    single.holdUntil = Date.now() + 150
+    save("first", "page:held")
+    harness.delay(40, function() {
+      harness.check("held: the write has not started", log.length === 0, log.join(","))
+      save("second", "page:held")
+      harness.delay(250, function() {
+        harness.check("held: the newer write replaced the held one and ran when the hold ended",
+                      log.join(",") === "superseded:first,start:second,settled:second", log.join(","))
+        log = []
+        single.holdUntil = Date.now() + 60000
+        save("moved", "page:moved")
+        harness.delay(40, function() {
+          harness.check("held: a long hold is still waiting", log.length === 0, log.join(","))
+          single.holdUntil = Date.now() + 30
+          harness.delay(120, function() {
+            harness.check("held: a hold moved earlier sends the write then",
+                          log.join(",") === "start:moved,settled:moved", log.join(","))
+            log = []
+            single.holdUntil = Date.now() + 60000
+            save("hidden", "page:hidden")
+            harness.delay(40, function() {
+              single.paused = true
+              harness.delay(80, function() {
+                harness.check("held: hiding the window sends the write at once",
+                              log.join(",") === "start:hidden,settled:hidden", log.join(","))
+                single.paused = false
+                log = []
+                save("awaited", "page:awaited")
+                harness.delay(40, function() {
+                  harness.check("held: back on screen, a write is held again", log.length === 0, log.join(","))
+                  single.settling = true
+                  harness.delay(80, function() {
+                    harness.check("held: a lane whose writes are waited on sends the write at once",
+                                  log.join(",") === "start:awaited,settled:awaited", log.join(","))
+                    single.settling = false
+                    single.holdUntil = 0
+                    harness.next()
+                  })
+                })
+              })
+            })
+          })
+        })
+      })
     })
   }
 

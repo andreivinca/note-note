@@ -3,12 +3,18 @@ import contextlib
 import copy
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+# Private state and cache, set before the provider is imported: no test reads
+# or writes the user's own.
+WORK = tempfile.TemporaryDirectory(prefix="note-note-onenote-inventory-")
+os.environ["NOTE_NOTE_STATE_DIR"] = WORK.name + "/state"
+os.environ["NOTE_NOTE_CACHE_DIR"] = WORK.name + "/cache"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import onenote
 import notebook_inventory as inventory
@@ -749,12 +755,51 @@ class InventoryTests(unittest.TestCase):
         self.assertFalse(result["editable"])
         self.assertIn("read-only", result["reason"])
 
+    def test_a_page_keeps_the_web_address_onenote_gives_it(self):
+        def record(href):
+            return onenote.page_record({"id": "p", "links": {"oneNoteWebUrl": {"href": href}}}, {"id": "s"})
+
+        address = "https://onedrive.live.com/redir.aspx?cid=abc&page=edit&resid=ABC!123&wd=target(S.one|1/Page|2/)"
+        self.assertEqual(record(address)["webUrl"], address)
+        self.assertEqual(record("https://contoso-my.sharepoint.com/personal/a/_layouts/15/Doc.aspx?x=1")["webUrl"],
+                         "https://contoso-my.sharepoint.com/personal/a/_layouts/15/Doc.aspx?x=1")
+        # An address a browser is sent to is https, bounded, and an address.
+        for href in ("http://onedrive.live.com/page", "onenote:https://d.docs.live.net/abc/Book/S.one",
+                     "javascript:alert(1)", "file:///etc/passwd", "https://", "https://[", 7, None,
+                     "https://onedrive.live.com/" + "x" * onenote.MAX_WEB_URL):
+            with self.subTest(href=href):
+                self.assertNotIn("webUrl", record(href))
+        for links in (None, [], {"oneNoteWebUrl": "https://onedrive.live.com/page"}, {"oneNoteWebUrl": {}}):
+            with self.subTest(links=links):
+                self.assertNotIn("webUrl", onenote.page_record({"id": "p", "links": links}, {"id": "s"}))
+
+    def test_usage_answers_each_budget_by_the_hour_and_the_command(self):
+        spent = {"graph-onenote": {3600 * 500000: {"update": 4, "page": 1}, 3600 * 500001: {"check": 2}},
+                 "onenote-web": {3600 * 500000: {"update": 2}}}
+        with patch.object(onenote.ratelimit, "usage", side_effect=lambda key: spent.get(key, {})), \
+                patch.object(onenote, "out") as output:
+            onenote.cmd_usage()
+        self.assertEqual(output.call_args.args[0], {
+            "graph-onenote": {"2027-01-15T08:00Z": {"update": 4, "page": 1}, "2027-01-15T09:00Z": {"check": 2}},
+            "graph-onenote-drive": {},
+            "onenote-web": {"2027-01-15T08:00Z": {"update": 2}}})
+
+    def test_a_run_is_counted_under_its_command_and_a_page_check_apart(self):
+        with patch.object(onenote.ratelimit, "doing") as doing, patch.object(onenote, "cmd_usage"), \
+                patch.object(onenote, "cmd_onenote_page"), patch.object(onenote, "cmd_onenote_page_check"), \
+                patch.object(onenote, "cmd_onenote_page_cached"):
+            for argv in (["onenote.py", "usage"], ["onenote.py", "page", "p"], ["onenote.py", "page", "p", "--check"],
+                         ["onenote.py", "page", "p", "--cached"]):
+                onenote.main(argv)
+        self.assertEqual([call.args[0] for call in doing.call_args_list], ["usage", "page", "check", "page"])
+
     def test_read_only_incoming_notebook_rejects_mutations_before_requests(self):
         cache = {"notebooks": [{"id": "family", "userRole": "Reader"}],
                  "sectionGroups": [{"id": "g", "notebookId": "family"}],
                  "sections": [{"id": "s", "notebookId": "family"}],
                  "pages": [{"id": "p", "sectionId": "s"}]}
-        commands = ((onenote.cmd_onenote_update, ("p", "-")),
+        commands = ((onenote.cmd_onenote_stage, ("p", "-")),
+                    (onenote.cmd_onenote_update, ("p", "-")),
                     (onenote.cmd_onenote_delete, ("p",)),
                     (onenote.cmd_onenote_create, ("s", "-")),
                     (onenote.cmd_onenote_create_section, ("family", "-")),

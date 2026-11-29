@@ -617,8 +617,10 @@ class is set: extended property `String 0x001A` = `IPM.StickyNote`.
   and other failures warn and retain cached content. These checks resume
   with the rest of notebook discovery after a background budget pause.
 - `lastModifiedDateTime` is **not reliably updated** when a page is edited
-  (an edit from a phone left a 2021 timestamp), so the open page is re-read on
-  a poll and compared by text.
+  (an edit from a phone left a 2021 timestamp), so the open page is re-read
+  when it is due a check and compared by text, and a page kept on the device
+  is vouched for by OneDrive's report of its section, not by this timestamp
+  ([OneNote changes](onenote-changes.md)).
 - The account-wide `/me/onenote/pages` refuses accounts with many sections
   (*"The number of maximum sections is exceeded"*); list per section, in
   parallel, with a cache.
@@ -810,10 +812,24 @@ the answer — and *cheaply* is load-bearing: the OneNote poll used to re-list
 every expanded section every minute, up to 11 requests a minute, which is 660
 an hour against a budget of 400. Polling alone could exhaust the account. It
 now checks the open page and the section that page is in, and leaves the rest
-to the periodic listing above. And only while that section changed: OneDrive's
-delta, an official Graph API, says which section files changed in one request
-on OneDrive's budget, so a quiet minute costs OneNote nothing
-([OneNote changes](onenote-changes.md)).
+to the periodic listing above. And only while that section changed: OneDrive,
+through official Graph APIs and on its own budget, says which section files
+changed, so a quiet minute costs OneNote nothing, a change this app made
+itself costs one check instead of three, and a page opened before opens
+again without a request ([OneNote changes](onenote-changes.md)).
+
+**Saves are rationed, so they are spaced.** A save is at least two OneNote
+requests, a read and a write, and autosave fires a second and a half after
+the typing pauses: one save every twenty seconds of steady writing spent the
+whole hour's budget, and then nothing saved until it came back. A save now
+has two steps. `onenote.py stage` keeps the text on the device at once, with
+no request; `update` writes the staged text to the page, and answers how
+long the next save should wait (`ratelimit.spacing`): nothing while less
+than half the hour is spent, and past that what spreads the rest until the
+hour gives requests back. The lane holds its saves for that long, a newer
+save replacing the held one, and sends what is held when the window goes
+away. `onenote.py usage` says where the budget went
+([testing](testing.md#where-the-budget-goes)).
 
 ---
 

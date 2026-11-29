@@ -68,10 +68,12 @@ See [packages](plugins.md) and [the storage map](standalone.md).
 
 ## Responsibilities
 
-**The launchers own** windows, activation and runtime-specific adapters.
+**The launchers own** windows, activation and runtime-specific adapters, and
+give the workspace the version About shows (`version`): the Omarchy plugin
+from the manifest the shell hands it, the standalone app from its executable.
 **The workspace (`Workspace.qml`) owns** the title bar
-(search, the binder's tabs, the menu holding Detach, Settings and Key
-bindings), the pages that stand in for the workspace, the view bar (whose notes, where they
+(search, the binder's tabs, the menu holding Detach, Settings, Key
+bindings and About), the pages that stand in for the workspace, the view bar (whose notes, where they
 live, save state, status, word count), the sidebar model, selection, the
 editor, the autosave state machine, keyboard shortcuts, the state file, and
 rendering the device-code sign-in screen for accounts a provider created. The

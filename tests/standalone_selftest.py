@@ -238,6 +238,7 @@ def main():
         theme.mkdir(parents=True)
         (theme / "colors.toml").write_text("background='#182736'\nforeground='#e0e4e8'\naccent='#6090d0'\n")
         env["XDG_CURRENT_DESKTOP"] = "Hyprland"
+        env["NOTE_NOTE_EXPECT_VERSION"] = version
         source = (ROOT / "tests/standalone_launch.qml").read_text()
         harness.write_text(source.replace('"app/', '"' + resources.as_uri() + '/'))
         try:

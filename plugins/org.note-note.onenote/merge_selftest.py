@@ -587,6 +587,12 @@ class SaveFixture(unittest.TestCase):
         patch.object(onenote, "ONENOTE_AUDIO_DIR", str(Path(self.temp.name) / "audio")).start()
         patch.object(onenote, "AUDIO_INDEX", str(Path(self.temp.name) / "audio/index.json")).start()
         patch.object(onenote, "PENDING_UPLOADS_DIR", str(Path(self.temp.name) / "uploads")).start()
+        patch.object(onenote, "ONENOTE_PAGES_DIR", str(Path(self.temp.name) / "pages")).start()
+        patch.object(onenote, "ONENOTE_CHANGES", str(Path(self.temp.name) / "changes.json")).start()
+        # Every load here reads the scripted page: the tests change it between
+        # two loads, as another device would. KeptPageTests opens kept pages.
+        self.pages_kept = patch.object(onenote, "kept_page", return_value=None)
+        self.pages_kept.start()
         patch.object(onenote, "cached_audio", side_effect=lambda src, title: self.audio_paths.get(src)).start()
 
     def written_id(self, tag):
@@ -667,10 +673,23 @@ class SaveFixture(unittest.TestCase):
     def load(self, page_id="page"):
         return self.invoke(onenote.cmd_onenote_page, page_id)
 
-    def save(self, value, view, resolution=None, page_id="page"):
+    def stage(self, value, view, page_id="page"):
+        """Hand the editor's text over, as the provider does before a save."""
+        path = Path(self.temp.name) / "staged.json"
+        path.write_text(json.dumps(dict(value, view=view)))
+        return self.invoke(onenote.cmd_onenote_stage, page_id, str(path))
+
+    def update_payload(self, view="", resolution=None):
         path = Path(self.temp.name) / "payload.json"
-        path.write_text(json.dumps(dict(value, view=view, resolution=resolution)))
-        return self.invoke(onenote.cmd_onenote_update, page_id, str(path))
+        path.write_text(json.dumps({"view": view, "resolution": resolution}))
+        return str(path)
+
+    def save(self, value, view, resolution=None, page_id="page"):
+        """A save as the provider runs it: the draft staged, then written."""
+        staged = self.stage(value, view, page_id)
+        if not staged.get("ok"):
+            return staged
+        return self.invoke(onenote.cmd_onenote_update, page_id, self.update_payload(view, resolution))
 
 
 class SaveTests(SaveFixture):
@@ -2078,6 +2097,79 @@ class SaveTests(SaveFixture):
         self.assertTrue(result["conflict"])
         self.assertFalse(any(call[0] == "PATCH" for call in self.calls))
 
+    def test_staging_keeps_the_draft_on_this_device_without_a_request(self):
+        loaded = self.load()
+        self.calls.clear()
+        self.assertEqual(self.stage(note("typed"), loaded["view"]), {"ok": True})
+        self.assertEqual(self.calls, [])
+        # A restart recovers it, still unsaved.
+        recovered = self.load()
+        self.assertTrue(recovered["recovered"])
+        self.assertEqual(recovered["body"], "typed")
+        self.assertEqual(self.calls, [])
+
+    def test_a_save_writes_the_newest_text_staged(self):
+        loaded = self.load()
+        self.assertTrue(self.stage(note("first thought"), loaded["view"]).get("ok"))
+        self.assertTrue(self.stage(note("second thought"), loaded["view"]).get("ok"))
+        saved = self.invoke(onenote.cmd_onenote_update, "page", self.update_payload(loaded["view"]))
+        self.assertTrue(saved["ok"], saved)
+        self.assertEqual(saved["body"], "second thought")
+        self.assertFalse(saved["merged"])
+        self.assertNotIn("first thought", self.remote)
+        self.assertIn("second thought", self.remote)
+
+    def test_a_save_whose_text_an_earlier_save_wrote_answers_what_the_page_holds(self):
+        # The save of older text started late and found newer text staged:
+        # it wrote that, with the phone's line merged in. The newer text's
+        # own save then finds nothing staged, and makes no request.
+        loaded = self.load()
+        self.remote = page_html(note("phone\n\nmiddle\n\nthree"))
+        self.assertTrue(self.stage(note("one\n\nmiddle\n\napp"), loaded["view"]).get("ok"))
+        first = self.invoke(onenote.cmd_onenote_update, "page", self.update_payload(loaded["view"]))
+        self.assertTrue(first["ok"] and first["merged"], first)
+        self.calls.clear()
+        second = self.invoke(onenote.cmd_onenote_update, "page", self.update_payload(loaded["view"]))
+        self.assertEqual(self.calls, [])
+        self.assertTrue(second["ok"] and second["merged"], second)
+        self.assertEqual((second["title"], second["body"]), (first["title"], first["body"]))
+        # The editor saves on from the view it is answered.
+        later = self.save(note(second["body"] + "\n\nmore"), second["view"])
+        self.assertTrue(later["ok"], later)
+        self.assertIn("more", self.remote)
+
+    def test_an_editor_overtaken_after_many_saves_still_saves_from_its_view(self):
+        # The editor holds the view it loaded under for the whole session,
+        # and the journal keeps a bounded number of views: the answer to an
+        # overtaken save must not cost the editor its own.
+        loaded = self.load()
+        for index in range(15):
+            self.assertTrue(self.save(note("draft %d" % index), loaded["view"])["ok"])
+        overtaken = self.invoke(onenote.cmd_onenote_update, "page", self.update_payload(loaded["view"]))
+        self.assertTrue(overtaken["ok"] and overtaken["merged"], overtaken)
+        self.assertTrue(self.save(note("typed after it"), loaded["view"]).get("ok"))
+        self.assertIn("typed after it", self.remote)
+
+    def test_a_save_with_nothing_ever_staged_is_refused(self):
+        loaded = self.load()
+        answer = self.invoke(onenote.run, ["onenote.py", "update", "page", self.update_payload(loaded["view"])])
+        self.assertEqual(answer, {"error": "nothing is staged to save; reopen the note"})
+        self.assertFalse(any(call[0] == "PATCH" for call in self.calls))
+
+    def test_a_save_answers_how_long_the_next_should_wait(self):
+        loaded = self.load()
+        with patch.object(onenote.ratelimit, "spent", side_effect=lambda key: 5), \
+                patch.object(onenote.ratelimit, "spacing",
+                             side_effect=lambda key, windows, cost: 30.0 if key == "graph-onenote" else 0.0) as spacing, \
+                patch.object(onenote._image_budget, "start"):
+            # Three of the five requests fetched pictures, which the next
+            # save finds cached: they are not what a save costs.
+            onenote._image_budget.used = 3
+            saved = self.save(note("paced"), loaded["view"])
+        self.assertEqual(saved["nextSaveAfter"], 30.0)
+        self.assertEqual({call.args[0]: call.args[2] for call in spacing.call_args_list},
+                         {"graph-onenote": 2, "graph-onenote-drive": 5, "onenote-web": 5})
+
     def test_no_change_has_no_write(self):
         loaded = self.load()
         result = self.save(loaded, loaded["view"])
@@ -2128,11 +2220,10 @@ class SaveTests(SaveFixture):
     def queued_save(self, value, view):
         """A save run as the host's request queue runs it: through the entry
         point, and again for as long as it answers throttled or transient."""
-        path = Path(self.temp.name) / "payload.json"
-        path.write_text(json.dumps(dict(value, view=view)))
+        self.assertTrue(self.stage(value, view).get("ok"))
         answers = []
         while len(answers) < 4:
-            answers.append(self.invoke(onenote.run, ["onenote.py", "update", "page", str(path)]))
+            answers.append(self.invoke(onenote.run, ["onenote.py", "update", "page", self.update_payload(view)]))
             if answers[-1].get("kind") not in ("throttled", "transient"):
                 break
         return answers
@@ -2209,9 +2300,8 @@ class SaveTests(SaveFixture):
         loaded = self.load()
         local = note("one\n\nadded\n\nmiddle\n\nthree", "New title")
         with self.http_transport(self.throttle_title_once(stale_reads=1)):
-            path = Path(self.temp.name) / "payload.json"
-            path.write_text(json.dumps(dict(local, view=loaded["view"])))
-            answer = self.invoke(onenote.run, ["onenote.py", "update", "page", str(path)])
+            self.assertTrue(self.stage(local, loaded["view"]).get("ok"))
+            answer = self.invoke(onenote.run, ["onenote.py", "update", "page", self.update_payload(loaded["view"])])
             self.assertEqual(answer.get("kind"), "throttled")
             # The app restarts: the note opens from its recovered draft, which
             # the host saves again with the draft's own view.
@@ -2311,7 +2401,7 @@ class SaveTests(SaveFixture):
         loaded = self.load()
         with self.store() as store:
             store.stage(loaded["view"], note("unsaved"))
-        checked = self.invoke(onenote.cmd_onenote_page, "page", True)
+        checked = self.invoke(onenote.cmd_onenote_page_check, "page")
         self.assertEqual(checked["body"], loaded["body"])
         self.assertNotIn("view", checked)
         with self.store() as store:
@@ -2622,10 +2712,10 @@ class NativeSaveTests(SaveFixture):
         loaded = self.load()
         reads = self.reads
         for _ in range(2):
-            self.assertEqual(self.invoke(onenote.cmd_onenote_page, "page", True)["body"], loaded["body"])
+            self.assertEqual(self.invoke(onenote.cmd_onenote_page_check, "page")["body"], loaded["body"])
         self.assertEqual(self.reads, reads)
         self.page("- One\n  - Two\n- Three\n- Four")
-        self.assertEqual(self.invoke(onenote.cmd_onenote_page, "page", True)["body"], "- One\n  - Two\n- Three\n- Four")
+        self.assertEqual(self.invoke(onenote.cmd_onenote_page_check, "page")["body"], "- One\n  - Two\n- Three\n- Four")
         self.assertEqual(self.reads, reads + 1)
 
     def test_a_page_whose_list_levels_are_not_returned_opens_read_only(self):

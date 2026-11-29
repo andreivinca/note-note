@@ -225,13 +225,18 @@ ShellRoot {
     app.chooseRowAction(row, { id: "newSection", title: "New section", prompt: "Section name" })
     check("a name asked for something new opens on an empty field", !!field && field.text === "")
     app.cancelPrompt()
+    var spaced = app.queueFor("selftest-spaced", null)
+    check("a lane holds its spaced writes while the note is free", spaced.settling === false)
     app.chooseRowAction(row, rename)
     app.submitPrompt("Ideas")
     check("the new name reaches the provider while the note is held",
           actions.length === 1 && actions[0].value === "Ideas" && held(), app.debugState())
+    check("while an action holds the note, no lane holds a write back, old or new",
+          spaced.settling === true && app.queueFor("selftest-spaced-later", null).settling === true)
     saves.shift()({})
     actions.shift().callback()
     check("an action answered with nothing lets go of the note", !held(), app.debugState())
+    check("and the lanes space their writes again", spaced.settling === false)
     app.runRowAction(row, { id: "delete" }, "")
     actions.shift().callback({ removed: ["rows:Plans/a"] })
     check("the open note its action removed is put away", app.currentPath === "" && !app.dirty, app.debugState())
@@ -1527,7 +1532,26 @@ ShellRoot {
     function login() { logins++ }
     function relogin() { destructiveLogins++ }
   }
-  OneNote.Provider { id: oneNote; ms: oneNoteAccount }
+  // A OneNote provider whose script a test stands in for. What the script
+  // answers without a request (onenote.py, page --cached) is the page the
+  // test put in `kept`, or none, which sends the load through the lane; the
+  // commands a job would run are kept in `commands` instead, the last of
+  // each found by `ran`.
+  component ScriptedOneNote: OneNote.Provider {
+    property var kept: ({})
+    property var commands: []
+    function runLocal(args, payload, callback) {
+      callback(args[0] === "page" ? kept[args[1]] || { miss: true } : { error: "not run in this test" })
+      return { cancel: function() {} }
+    }
+    function runScript(args, payload, ctx) {
+      commands.push({ args: args, payload: payload, context: ctx })
+    }
+    function ran(command) {
+      return commands.filter(function(run) { return run.args[0] === command }).pop()
+    }
+  }
+  ScriptedOneNote { id: oneNote; ms: oneNoteAccount }
   // An account of its own, so switching it reaches no other provider.
   QtObject {
     id: stubAccount
@@ -1650,9 +1674,39 @@ ShellRoot {
     id: mergeLane
     property var jobs: []
     property int depth: 0
+    property real holdUntil: 0
     function enqueue(options, start, settled) {
       jobs.push({ options: options, start: start, settled: settled })
       return { cancel: function() {} }
+    }
+    function cancelOwner(owner) {}
+  }
+  // The queue OneNote stages its saves in, answering each at once: as the
+  // script does once the text is kept, so the save reaches the lane, unless
+  // a test sets another `answer` (null for a staging that was superseded).
+  // While `holding`, the answers wait for `release`.
+  QtObject {
+    id: stagingLane
+    property int writeDepth: 0
+    property var staged: []
+    property var answer: ({ ok: true })
+    property bool holding: false
+    property var waiting: []
+    function enqueue(options, start, settled) {
+      staged.push(options.key)
+      start({ done: function(result) {} })
+      var given = answer
+      waiting.push(function() { settled(given, { superseded: given === null, cancelled: false }) })
+      if (!holding) {
+        release()
+      }
+      return { cancel: function() {} }
+    }
+    function release() {
+      holding = false
+      while (waiting.length) {
+        waiting.shift()()
+      }
     }
     function cancelOwner(owner) {}
   }
@@ -1691,11 +1745,8 @@ ShellRoot {
   Component { id: oneNoteFactory; OneNote.Provider {} }
   Component {
     id: creatingOneNoteFactory
-    OneNote.Provider {
-      property var commands: []
-      function runScript(args, payload, ctx) {
-        commands.push({ args: args, payload: payload, context: ctx })
-      }
+    ScriptedOneNote {
+      drafts: stagingLane
     }
   }
   Notes.NoteSession {
@@ -2566,6 +2617,19 @@ ShellRoot {
     var sharedSave = null
     oneNote.save("onenote:page", "Title", "Attempted edit", function(result) { sharedSave = result }, {})
     check("read-only shared pages reject saves before queuing", !!sharedSave.error && oneNote.bodies.page.body === "Shared")
+    var menuOf = function() {
+      return oneNote.bookRows("book", "", 0).filter(function(row) { return row.kind === "note" })[0].menu
+        .map(function(item) { return item.id }).join()
+    }
+    check("a page OneNote gave no web address for offers no link", menuOf() === "")
+    var unlinked = null
+    oneNote.rowAction("onenote:page", "copyLink", "", function(result) { unlinked = result })
+    check("asking for the link of a page without one is an error", !!unlinked.error)
+    oneNote.pages = [{ id: "page", sectionId: "section", title: "Note", webUrl: "https://onedrive.live.com/page" }]
+    check("a read-only page can be opened in OneNote and linked to, and not deleted", menuOf() === "openInOneNote,copyLink")
+    oneNote.onNotebooks = [{ id: "book", name: "Book", userRole: "Owner" }]
+    check("a page the account can write is offered its links and its delete", menuOf() === "openInOneNote,copyLink,delete")
+    oneNote.pages = [{ id: "page", sectionId: "section", title: "Note" }]
     oneNote.onNotebooks = []
     oneNote.expanded = previousExpansion
     oneNote.rebuild()
@@ -2574,13 +2638,21 @@ ShellRoot {
     var onChanged = function(path) { changed++ }
     oneNote.noteChanged.connect(onChanged)
     oneNote.rq = mergeLane
+    oneNote.drafts = stagingLane
     check("OneNote starts listing when its lane becomes available",
           oneNote.listPending && mergeLane.jobs.length === 1 && mergeLane.jobs[0].options.key === "list")
     mergeLane.jobs.shift().settled({ sections: oneNote.onSections, pages: oneNote.pages, inventoryComplete: true })
-    oneNote.cacheBody("onenote:page", { title: "Title", body: "original", view: "editor-base", editable: true })
+    oneNote.kept = { page: { title: "Title", body: "original", view: "editor-base", editable: true, current: true } }
     oneNoteSession.selectPath("onenote:page")
+    check("a page kept on the device and known current opens without the lane",
+          document.body === "original" && oneNoteSession.editingView === "editor-base" && mergeLane.jobs.length === 0)
     var baseline = { view: oneNoteSession.editingView }
+    stagingLane.staged = []
     oneNote.save("onenote:page", "Title", "first edit", function(r) {}, baseline)
+    check("a OneNote save is staged on the device, then held in the lane for its turn",
+          stagingLane.staged.join() === "page:page" && mergeLane.jobs.length === 1 &&
+          mergeLane.jobs[0].options.key === "page:page" && mergeLane.jobs[0].options.mode === "replace" &&
+          mergeLane.jobs[0].options.held === true && mergeLane.jobs[0].options.flush === true)
     oneNote.save("onenote:page", "Title", "second edit", function(r) {}, baseline)
     oneNote.applyCheck("onenote:page", { title: "Title", body: "phone edit", editable: true })
     check("poll leaves an active OneNote editing baseline intact", oneNoteSession.editingView === "editor-base")
@@ -2590,12 +2662,106 @@ ShellRoot {
     mergeLane.jobs.shift().settled({ title: "Title", body: "newer merge", view: "new-result", merged: true })
     check("successful merge has a separate future editing view", changed === 1 &&
           oneNote.bodies.page.view === "new-result" && oneNoteSession.editingView === "editor-base")
+    oneNote.kept = { page: { title: "Title", body: "newer merge", view: "new-result", editable: true, current: true } }
     oneNoteSession.reloadCurrent()
     check("baseline switches when the merged note is displayed", oneNoteSession.editingView === "new-result")
     changed = 0
     oneNote.save("onenote:page", "Title", "ordinary edit", function(r) {}, { view: oneNoteSession.editingView })
-    mergeLane.jobs.shift().settled({ title: "Title", body: "ordinary edit", view: "ordinary-result", merged: false })
+    mergeLane.jobs.shift().settled({ title: "Title", body: "ordinary edit", view: "ordinary-result", merged: false,
+                                     nextSaveAfter: 30 })
     check("ordinary autosave does not reload and clear undo", changed === 0)
+    check("a save's answer holds the lane's next save for as long as it asks",
+          mergeLane.holdUntil > Date.now() + 29000 && mergeLane.holdUntil <= Date.now() + 30000, mergeLane.holdUntil)
+    // A section's request waits for the saves accepted before it
+    // (afterWrites): held, they would keep it waiting as long.
+    oneNote.afterWrites = [function() {}]
+    check("a section's request waiting for the saves ends their hold", mergeLane.holdUntil === 0, mergeLane.holdUntil)
+    oneNote.save("onenote:page", "Title", "while it waits", function(r) {}, { view: oneNoteSession.editingView })
+    mergeLane.jobs.shift().settled({ title: "Title", body: "while it waits", view: "waited", merged: false,
+                                     nextSaveAfter: 30 })
+    check("and a save answered meanwhile does not hold the next", mergeLane.holdUntil === 0, mergeLane.holdUntil)
+    oneNote.afterWrites = []
+    check("the hold is back once the request has gone", mergeLane.holdUntil > Date.now() + 29000, mergeLane.holdUntil)
+    oneNote.saveHold = 0
+    check("a hold that ended holds nothing", mergeLane.holdUntil === 0)
+    var refused = null
+    stagingLane.answer = { error: "the original note version is unavailable; reopen the note before saving" }
+    oneNote.save("onenote:page", "Title", "not staged", function(r) { refused = r }, { view: "gone" })
+    check("a save the device could not stage is refused and never sent",
+          !!refused.error && mergeLane.jobs.length === 0)
+    stagingLane.answer = null
+    oneNote.save("onenote:page", "Title", "superseded", function(r) { refused = r }, { view: "gone" })
+    check("a staging a newer save replaced answers as a superseded save", !refused.error && mergeLane.jobs.length === 0)
+    stagingLane.answer = { ok: true }
+    // A page kept on the device that may not be the page OneNote holds is
+    // shown at once, and opened again through the lane to find out.
+    oneNoteSession.selectPath("")
+    oneNote.kept = { page: { title: "Title", body: "kept a day ago", view: "kept-view", editable: true, current: false } }
+    changed = 0
+    oneNoteSession.selectPath("onenote:page")
+    check("a kept page not known current is shown, and opened again through the lane",
+          document.body === "kept a day ago" && oneNoteSession.editingView === "kept-view" &&
+          mergeLane.jobs.length === 1 && mergeLane.jobs[0].options.key === "load:onenote:page")
+    mergeLane.jobs.shift().settled({ title: "Title", body: "kept a day ago", view: "confirmed", editable: true })
+    check("a kept page OneNote still holds stays as shown",
+          changed === 0 && oneNoteSession.editingView === "kept-view" && document.body === "kept a day ago")
+    oneNoteSession.selectPath("")
+    oneNoteSession.selectPath("onenote:page")
+    mergeLane.jobs.shift().settled({ title: "Title", body: "changed on the phone", view: "newer", editable: true })
+    check("a kept page OneNote no longer holds is reported changed", changed === 1)
+    // The script kept the page it read: the reload that follows shows it,
+    // and asks for nothing more.
+    oneNote.kept = { page: { title: "Title", body: "changed on the phone", view: "reloaded", editable: true, current: true } }
+    oneNoteSession.reloadCurrent()
+    check("the reload after a changed page shows what was read, without asking again",
+          document.body === "changed on the phone" && oneNoteSession.editingView === "reloaded" &&
+          mergeLane.jobs.length === 0 && oneNote.unconfirmed === "")
+    oneNote.kept = { page: { title: "Title", body: "kept a day ago", view: "kept-view", editable: true, current: false } }
+    changed = 0
+    oneNoteSession.selectPath("")
+    oneNoteSession.selectPath("onenote:page")
+    mergeLane.jobs.shift().settled({ error: "OneNote is not answering" })
+    check("a failed confirmation leaves the kept page on screen, unconfirmed",
+          changed === 0 && document.body === "kept a day ago" && oneNote.unconfirmed === "onenote:page")
+    oneNote.pollTick = 2
+    oneNote.poll("onenote:page")
+    check("the minute's poll asks again for a page still unconfirmed, in place of its round",
+          mergeLane.jobs.length === 1 && mergeLane.jobs[0].options.key === "load:onenote:page")
+    mergeLane.jobs.shift().settled(null)
+    check("a confirmation dropped with the window hidden leaves the page unconfirmed",
+          oneNote.unconfirmed === "onenote:page")
+    oneNote.pollTick = 2
+    oneNote.poll("onenote:page")
+    mergeLane.jobs.shift().settled({ title: "Title", body: "kept a day ago", view: "confirmed-late", editable: true })
+    check("a page OneNote has answered for is confirmed", oneNote.unconfirmed === "" && changed === 0)
+    oneNote.pollTick = 2
+    oneNote.poll("onenote:page")
+    check("and the poll goes back to asking OneDrive what changed",
+          mergeLane.jobs.length === 1 && mergeLane.jobs[0].options.key === "changes")
+    mergeLane.jobs.shift().settled(null)
+    // The host loads a changed note again only when nothing is in the way,
+    // so a page found changed stays owed to it until it has.
+    oneNote.applyCheck("onenote:page", { title: "Title", body: "changed while an edit was unsaved", editable: true })
+    check("a page found changed is told to the host, and owed a reload until it loads",
+          changed === 1 && oneNote.stale === "onenote:page")
+    oneNote.pollTick = 2
+    oneNote.poll("onenote:page")
+    check("the minute's poll tells the host again, and asks nothing",
+          changed === 2 && mergeLane.jobs.length === 0 && oneNote.stale === "onenote:page")
+    oneNote.kept = { page: { title: "Title", body: "changed while an edit was unsaved", view: "loaded-late",
+                             editable: true, current: true } }
+    oneNoteSession.reloadCurrent()
+    check("the load that shows the changed page settles it",
+          oneNote.stale === "" && document.body === "changed while an edit was unsaved")
+    oneNote.pollTick = 2
+    oneNote.poll("onenote:page")
+    check("and the poll asks OneDrive again", changed === 2 && mergeLane.jobs.length === 1 &&
+          mergeLane.jobs[0].options.key === "changes")
+    mergeLane.jobs.shift().settled(null)
+    oneNote.kept = { page: { title: "Title", body: "ordinary edit", view: "ordinary-result", editable: true, current: true } }
+    oneNoteSession.selectPath("")
+    oneNoteSession.selectPath("onenote:page")
+    changed = 0
     var conflictResult = null
     oneNote.save("onenote:page", "Title", "overlap", function(r) { conflictResult = r }, { view: oneNoteSession.editingView })
     mergeLane.jobs.shift().settled({ error: "conflict", conflict: conflictPane.conflict })
@@ -2620,6 +2786,7 @@ ShellRoot {
     oneNoteSession.currentPath = ""
     oneNote.noteChanged.disconnect(onChanged)
     oneNote.rq = null
+    oneNote.drafts = null
   }
   function oneNoteCreationCases() {
     var source = creatingOneNoteFactory.createObject(test, { ms: oneNoteAccount })
@@ -2691,10 +2858,11 @@ ShellRoot {
           !creationSession.drafts[first] && source.lastPages.n === "onenote:real-first")
     var firstSave = mergeLane.jobs.shift()
     firstSave.start({ done: function(result) {} })
-    check("the first save uses the remote ID and the new page's merge baseline",
-          source.commands[0].args[0] === "update" && source.commands[0].args[1] === "real-first" &&
-          JSON.parse(source.commands[0].payload).view === "first-base" &&
-          JSON.parse(source.commands[0].payload).body === "early content")
+    check("the first save stages under the remote ID and the new page's merge baseline, and writes that page",
+          source.ran("stage").args[1] === "real-first" &&
+          JSON.parse(source.ran("stage").payload).view === "first-base" &&
+          JSON.parse(source.ran("stage").payload).body === "early content" &&
+          source.ran("update").args[1] === "real-first")
     firstSave.settled({ title: "Typed immediately", body: "early content", view: "first-saved" })
     check("a save accepted under a draft ID finishes under the permanent ID",
           !creationSession.busy && !creationSession.drafts["onenote:real-first"])
@@ -2709,7 +2877,8 @@ ShellRoot {
     var lateSave = mergeLane.jobs.shift()
     lateSave.start({ done: function(result) {} })
     check("a conversion finishing after creation saves the new identity and baseline",
-          source.commands[1].args[1] === "real-second" && JSON.parse(source.commands[1].payload).view === "second-base")
+          source.ran("update").args[1] === "real-second" && source.ran("stage").args[1] === "real-second" &&
+          JSON.parse(source.ran("stage").payload).view === "second-base")
     lateSave.settled({ title: "", body: "conversion still running", view: "second-saved" })
     var synced = [original[0], original[1], { id: "real-first", sectionId: "s", title: "Typed immediately", modified: "1" },
                   { id: "real-second", sectionId: "s", title: "", modified: "2" }, original[2]]
@@ -2835,10 +3004,12 @@ ShellRoot {
     source.pages = pages
     source.rq = mergeLane
     mergeLane.jobs.shift().settled({ sections: source.onSections, pages: pages })
+    var kept = {}
     pages.forEach(function(page) {
-      source.cacheBody(source.pathOf(page.id), { title: page.title, body: "body " + page.id,
-                       view: page.id + "-base", editable: true })
+      kept[page.id] = { title: page.title, body: "body " + page.id, view: page.id + "-base", editable: true,
+                        current: true }
     })
+    source.kept = kept
     creationSession.selectPath("onenote:b")
     document.title = "Unsaved title"
     document.body = "unsaved text before deletion"
@@ -2931,6 +3102,15 @@ ShellRoot {
     unlistedDelete.settled({ error: "not found" })
     check("a failed delete of an unlisted page restores no row",
           !source.pageAt("onenote:unlisted") && completions[completions.length - 1].result.error === "not found")
+    var stagedSave = null
+    stagingLane.holding = true
+    source.save("onenote:d", "D", "typed as the delete was asked", function(result) { stagedSave = result }, { view: "d-base" })
+    source.remove("onenote:d", function(result) {})
+    var deleteD = mergeLane.jobs.shift()
+    stagingLane.release()
+    check("a save still being staged when its page is deleted is carried off by the delete, and never sent",
+          stagedSave !== null && !stagedSave.error && deleteD.options.key === "page:d" && mergeLane.jobs.length === 0)
+    deleteD.settled({})
     creationSession.selectPath("")
     creationSession.source = null
     source.destroy()
@@ -2974,43 +3154,43 @@ ShellRoot {
     source.destroy()
   }
 
-  // The minute's poll asks OneDrive which sections changed, and checks the
-  // open page and lists its section only while that section changed, or
-  // while OneDrive cannot say.
+  // The minute's poll asks OneDrive what changed, naming the open page and
+  // its section, and checks the page and lists the section when the answer
+  // says the page is due, or says nothing.
   function oneNotePollCases() {
     var source = creatingOneNoteFactory.createObject(test, { ms: oneNoteAccount })
     source.onSections = [{ id: "s", name: "Section", notebookId: "n", notebook: "Notebook" }]
     source.pages = [{ id: "a", sectionId: "s", title: "A" }]
     source.rq = mergeLane
     mergeLane.jobs.shift().settled({ sections: source.onSections, pages: source.pages, inventoryComplete: true })
-    var round = function(answer) {
-      source.poll("onenote:a")
-      source.poll("onenote:a")
-      source.poll("onenote:a")
+    var round = function(answer, path) {
+      source.poll(path || "onenote:a")
+      source.poll(path || "onenote:a")
+      source.poll(path || "onenote:a")
       var asked = mergeLane.jobs.shift()
+      source.commands = []
+      asked.start({ done: function() {} })
       asked.settled(answer)
       var keys = mergeLane.jobs.map(function(job) { return job.options.key })
       while (mergeLane.jobs.length) {
         mergeLane.jobs.shift().settled(null)
       }
-      return { asked: asked.options.key, keys: keys }
+      return { asked: asked.options.key, args: source.ran("changes").args.join(" "), keys: keys }
     }
-    var changed = round({ tracked: ["s"], changed: ["s"] })
-    check("the poll asks OneDrive which sections changed", changed.asked === "changes")
-    check("a section OneDrive reports changed has its page checked and its pages listed",
-          changed.keys.join() === "check:onenote:a,pages:s")
-    check("a section that just changed is checked again while Graph catches up",
-          round({ tracked: ["s"], changed: [] }).keys.join() === "check:onenote:a,pages:s")
-    source.changedSections = { s: Date.now() - source.changeSettleMs - 1 }
-    check("a quiet tracked section costs OneNote nothing", round({ tracked: ["s"], changed: [] }).keys.length === 0)
-    check("a section OneDrive does not track is checked as before",
-          round({ tracked: [], changed: [] }).keys.join() === "check:onenote:a,pages:s")
+    var due = round({ check: true })
+    check("the poll asks OneDrive what changed, naming the open page and its section",
+          due.asked === "changes" && due.args === "changes s a", due.args)
+    check("a page due a check is read again and its section listed", due.keys.join() === "check:onenote:a,pages:s")
+    check("a page not due costs OneNote nothing", round({ check: false }).keys.length === 0)
     source.pollTick = 0
     check("a failed round leaves the page checked as before",
           round({ error: "OneDrive did not list the changed files" }).keys.join() === "check:onenote:a,pages:s")
     check("a deferred round leaves the page checked as before",
           round({ deferred: true, retryAfter: 30 }).keys.join() === "check:onenote:a,pages:s")
     check("a cancelled round checks nothing", round(null).keys.length === 0)
+    var unlisted = round({ check: true }, "onenote:unlisted")
+    check("a page the listing has not reached is asked about without a section, and checked",
+          unlisted.args === "changes" && unlisted.keys.join() === "check:onenote:unlisted", unlisted.args)
     source.rq = null
     source.destroy()
   }

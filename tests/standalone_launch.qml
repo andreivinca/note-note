@@ -31,6 +31,8 @@ Native.Main {
         }
         window.check(workspace.visible && workspace.width === window.width && workspace.height === window.height,
                      "workspace must fill the visible window")
+        window.check(workspace.version === Platform.env("NOTE_NOTE_EXPECT_VERSION"),
+                     "About must show the manifest's version, not " + JSON.stringify(workspace.version))
         window.check(SystemTheme.source === "omarchy", "standalone must detect the Omarchy theme fixture")
         window.check(Design.Colors.background.toString() === "#182736", "shared UI must use the system background")
         window.check(window.palette.window.toString() === "#182736", "native controls must use the system background")

@@ -3,11 +3,18 @@ import copy
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+# Private state and cache, set before the provider is imported: no test reads
+# or writes the user's own.
+WORK = tempfile.TemporaryDirectory(prefix="note-note-onenote-lists-")
+os.environ["NOTE_NOTE_STATE_DIR"] = WORK.name + "/state"
+os.environ["NOTE_NOTE_CACHE_DIR"] = WORK.name + "/cache"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import onenote  # noqa: E402
 import list_edits as edits  # noqa: E402

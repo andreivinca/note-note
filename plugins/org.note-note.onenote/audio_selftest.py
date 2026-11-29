@@ -52,11 +52,13 @@ def no_requests():
 
 
 def read_page(html, read_only=False):
+    """The page as it is answered: read, and editable as its notebook lets."""
     with patch.object(onenote, "graph_raw", return_value=(200, html)), \
             patch.object(onenote, "search_ticket", return_value=None), patch.object(onenote, "remember_search"), \
             patch.object(onenote, "remember_images"), \
             patch.object(onenote, "resource_read_only", return_value=read_only):
-        return onenote.read_page("page-id")[0]
+        page = onenote.read_page("page-id")[0]
+        return onenote.shown("page-id", page, page)
 
 
 def cached(path, data):

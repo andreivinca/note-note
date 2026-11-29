@@ -258,8 +258,8 @@ Window {
       tryVerify(function() { return !shown("applicationMenu-providers") }, 5000, "a second click closes the menu")
       openProvidersMenu()
       var keys = menuItem("applicationMenu-keys"), settings = menuItem("applicationMenu-settings")
-      verify(menuItem("applicationMenu-providers").y < keys.y && keys.y < settings.y,
-             "Providers, Key bindings, then Settings last")
+      verify(menuItem("applicationMenu-providers").y < keys.y && keys.y < settings.y
+             && settings.y < menuItem("applicationMenu-about").y, "Providers, Key bindings, Settings, then About last")
       compare(workspace.providerSwitches.map(function(entry) { return entry.name }).join(),
               "Local notes,Sticky Notes,OneNote,Notion", "every provider, in the catalog's order, on or off")
       compare(workspace.providerSwitches.map(function(entry) { return entry.enabled }).join(),
@@ -316,6 +316,42 @@ Window {
       verify(!workspace.settings.busy && workspace.providerById("notion") === null)
       leaveThroughKeyBindings()
       editor.focusEditor()
+    }
+
+    // About says the version its host gave the workspace. Nothing under it
+    // answers while it is open, and the keyboard is where it was after.
+    function checkAbout(editor) {
+      workspace.version = "9.8.7"
+      editor.focusEditor()
+      var typed = editor.plainText()
+      function openAbout() {
+        mouseClick(findChild(workspace, "applicationMenu"))
+        tryVerify(function() { return shown("applicationMenu-about") }, 5000)
+        mouseClick(menuItem("applicationMenu-about"))
+        verify(workspace.aboutOpen, "About opens from the menu")
+      }
+      openAbout()
+      verify(!shown("applicationMenu-about"), "the menu closes behind About")
+      compare(findChild(workspace, "aboutVersion").text, "Version 9.8.7")
+      verify(!workspaceCommand("new-note").enabled, "no workspace action runs under About")
+      keyClick(Qt.Key_X)
+      compare(editor.plainText(), typed, "a key does not reach the note under About")
+      verify(workspace.aboutOpen, "a key that is not its own leaves About open")
+      keyClick(Qt.Key_Escape)
+      verify(!workspace.aboutOpen, "Escape closes About")
+      verify(editor.bodyFocused, "the keyboard is still in the note")
+      openAbout()
+      keyClick(Qt.Key_Return)
+      verify(!workspace.aboutOpen, "Enter closes About")
+      openAbout()
+      mouseClick(findChild(workspace, "aboutClose"))
+      verify(!workspace.aboutOpen, "its button closes About")
+      verify(editor.bodyFocused, "its button does not take the keyboard from the note")
+      openAbout()
+      mouseClick(workspace, 8, workspace.height - 8)
+      verify(!workspace.aboutOpen, "a click outside the card closes About")
+      compare(editor.plainText(), typed)
+      verify(workspaceCommand("new-note").enabled)
     }
 
     function checkWorkspaceCommands(editor) {
@@ -553,6 +589,7 @@ Window {
       checkPackageTools(editor)
       checkShortcutRebinding(editor)
       checkProvidersMenu(editor)
+      checkAbout(editor)
       var area = editor.tools.editor.textArea
       verify(!workspace.dirty, "clean before selection")
       var before = area.text

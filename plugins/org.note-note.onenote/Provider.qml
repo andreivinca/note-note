@@ -54,7 +54,15 @@ LaneProvider {
   // (services/requests/, docs/providers.md). Sticky Notes has a lane
   // of its own, so a OneNote throttle never reaches it.
   laneKey: "graph-onenote"
+  // The stagings of saves have a queue of their own, beside the lane: they
+  // ask nothing of OneNote, so they neither wait for its park nor are
+  // counted against it (save).
+  property var drafts: null
+  writingAside: root.drafts ? root.drafts.writeDepth > 0 : false
   Component.onCompleted: {
+    if (services && services.requests) {
+      root.drafts = services.requests.queueFor("onenote-drafts", root)
+    }
     if (services && services.microsoft) {
       root.ms = services.microsoft.create(root.id, root.microsoftScopes, root.microsoftClientId)
       // A sign-in from before the app asked for Files.ReadWrite still
@@ -83,7 +91,9 @@ LaneProvider {
   // Canonical page order includes pending deletions; visible rows hide them
   // until the remote result settles, so rollback retains their positions.
   property var pages: []         // [{ id, sectionId, title, modified }]
-  property var bodies: ({})      // id -> cached content and Python view token
+  // id -> the note last shown or saved: what a check is compared with
+  // (applyCheck), and what a page still being made opens as (load).
+  property var bodies: ({})
   property var loadVersions: ({})
   property var saveVersions: ({})
   // Provisional pages and pending deletes outlive an account change: each
@@ -366,6 +376,10 @@ LaneProvider {
   // A page's right-click menu (docs/providers.md, `menu`) where the notebook can
   // be written: the app's own delete.
   readonly property var noteMenu: [{ id: "delete", title: "Delete", icon: "󰆴", command: "deleteNote" }]
+  // A page OneNote gave a web address for (onenote.py, page_record): opened
+  // in the browser, or handed on as a link.
+  readonly property var linkMenu: [{ id: "openInOneNote", title: "Open in OneNote", icon: "󰏌" },
+                                   { id: "copyLink", title: "Copy link", icon: "󰌷" }]
 
   // One notebook's sections and groups in `groupId` — "" for the ones
   // directly in the notebook — with the open sections' pages and New Note
@@ -429,9 +443,10 @@ LaneProvider {
       return rows
     }
     var orderable = root.pageOrderingAvailable(sec)
-    var pageMenu = root.bookWritable(bookId) ? root.noteMenu : []
+    var writable = root.bookWritable(bookId)
     for (var p = 0; p < pages.length; p++) {
       var pg = pages[p]
+      var pageMenu = (pg.webUrl ? root.linkMenu : []).concat(writable ? root.noteMenu : [])
       rows.push({ kind: "note", path: pathOf(pg.id), title: pg.title, preview: "", menu: pageMenu,
                   level: level + 1 + (pg.level || 0),
                   reorder: orderable && root.orderedPage(pg)
@@ -874,6 +889,16 @@ LaneProvider {
   // A page of the section may still be saving, so a section's request waits
   // for the writes accepted before it.
   property var afterWrites: []
+  // When the next save may be written, by the last one's answer (sendSave),
+  // in epoch milliseconds: the lane holds its saves until then. Not while a
+  // section's request waits for them, which wants them written now.
+  property real saveHold: 0
+  Binding {
+    target: root.rq
+    property: "holdUntil"
+    value: root.afterWrites.length > 0 ? 0 : root.saveHold
+    when: root.rq !== null
+  }
   onWriteBusyChanged: {
     if (!root.writeBusy) {
       var waiting = root.afterWrites
@@ -893,6 +918,10 @@ LaneProvider {
     // On a notebook's row alone (notebookMenu): the group goes in it.
     if (id === "newSectionGroup") {
       root.createSectionGroup(path, value, cb)
+      return
+    }
+    if (id === "openInOneNote" || id === "copyLink") {
+      root.pageLinkAction(path, id, cb)
       return
     }
     var sec = root.sectionAt(path), group = root.groupAt(path)
@@ -942,6 +971,21 @@ LaneProvider {
       root.afterWrites = root.afterWrites.concat([run])
     } else {
       run()
+    }
+  }
+
+  // A page's web address, opened in the browser or put on the clipboard
+  // (linkMenu): nothing is asked of OneNote, and nothing of the note moves.
+  function pageLinkAction(path, id, cb) {
+    var page = root.pageAt(path)
+    if (!page || !page.webUrl) {
+      cb({ error: "OneNote gave no link for this page" })
+    } else if (id === "copyLink") {
+      Platform.copyText(page.webUrl)
+      root.statusRequested("Link copied")
+      cb({})
+    } else {
+      cb(Platform.openUrl(page.webUrl) ? {} : { error: "could not open the page in the browser" })
     }
   }
 
@@ -1147,7 +1191,8 @@ LaneProvider {
   }
 
   // ── running the script ──────────────────────────────────────────────
-  // The search cache's runs, outside the lane (SearchCache.qml).
+  // The runs outside the lane, which ask OneNote nothing: the search
+  // cache's (SearchCache.qml) and a page opened from this device (load).
   ProcessRunner { id: searchRunner }
   function runLocal(args, payload, callback) {
     return root.runProcess(searchRunner, args, payload, callback)
@@ -1467,8 +1512,10 @@ LaneProvider {
       root.listingError = ""
       root.searchInventoryReady = false
       root.searchInventoryComplete = false
-      root.trackedSections = ({})
-      root.changedSections = ({})
+      // A budget is counted for an account: another's saves wait for none.
+      root.saveHold = 0
+      root.unconfirmed = ""
+      root.stale = ""
       root.onSections = []
       root.onGroups = []
       root.orderRanks = ({})
@@ -1524,8 +1571,7 @@ LaneProvider {
   // one page, and only the first two must be ordered against each other.
   function cacheBody(path, result) {
     var id = root.idOf(path)
-    var page = root.pageAt(path)
-    var cached = Object.assign({}, result, { version: page ? page.modified || "" : "" })
+    var cached = Object.assign({}, result)
     if (root.noteReadOnly(path)) {
       cached.editable = false
       cached.reason = "This notebook is shared with you as read-only."
@@ -1534,18 +1580,23 @@ LaneProvider {
     return cached
   }
 
+  // A page opens from this device first (onenote.py, page --cached): the
+  // page as last read or saved, or a draft to recover, with no request, so
+  // it is on screen at once and stays readable while OneNote is parked.
+  // `current` says whether that is known to be the page OneNote holds; when
+  // it is not, the page is opened again through the lane, and shown again
+  // only if OneNote holds another (confirmPage). A page not kept here is
+  // opened through the lane.
   function load(path, cb) {
-    var id = idOf(path), cached = root.bodies[id], pg = pageAt(path)
+    var id = idOf(path)
+    root.unconfirmed = ""
+    root.stale = ""
     if (root.pendingDeletes[id]) {
       cb({ error: "The note is being deleted." })
       return
     }
     if (root.pendingPages[id]) {
-      cb(cached)
-      return
-    }
-    if (cached && cached.view && (!pg || cached.version === (pg.modified || ""))) {
-      cb(root.cacheBody(path, cached))
+      cb(root.bodies[id])
       return
     }
     if (!root.rq) {
@@ -1555,19 +1606,66 @@ LaneProvider {
     var version = (root.loadVersions[id] || 0) + 1
     root.loadVersions[id] = version
     var saveVersion = root.saveVersions[id] || 0
-    return root.rq.enqueue({ key: "load:" + path, mode: "dedupe", priority: 0, owner: root, label: "page" },
-      function(ctx) { root.runScript(["page", id], "", ctx) },
-      function(result) {
+    var deliver = function(result) {
+      if (root.loadVersions[id] === version && (root.saveVersions[id] || 0) === saveVersion) {
+        result = root.cacheBody(path, result)
+      }
+      cb(result)
+    }
+    var cancelled = false, opening = null
+    var reading = root.runLocal(["page", id, "--cached"], "", function(kept) {
+      if (cancelled) {
+        cb({ error: "not loaded — the window closed" })
+        return
+      }
+      if (kept && !kept.error && !kept.miss) {
+        deliver(kept)
+        if (!kept.current) {
+          root.unconfirmed = path
+          root.confirmPage(path)
+        }
+        return
+      }
+      opening = root.openPage(path, function(result) {
         if (!result || result.error) {
           cb(result || { error: "not loaded — the window closed" })
           return
         }
         searchCache.refresh()
-        if (root.loadVersions[id] === version && (root.saveVersions[id] || 0) === saveVersion) {
-          result = root.cacheBody(path, result)
-        }
-        cb(result)
+        deliver(result)
       })
+    })
+    return {
+      cancel: function() {
+        cancelled = true
+        if (opening) {
+          opening.cancel()
+        } else {
+          reading.cancel()
+        }
+      }
+    }
+  }
+
+  // The page as OneNote holds it, through the lane: the one kept here when
+  // OneDrive vouches for it, read from OneNote otherwise (onenote.py, page).
+  function openPage(path, settled) {
+    return root.rq.enqueue({ key: "load:" + path, mode: "dedupe", priority: 0, owner: root, label: "page" },
+      function(ctx) { root.runScript(["page", root.idOf(path)], "", ctx) }, settled)
+  }
+
+  // The page on screen came from this device and may not be the page
+  // OneNote holds: it is opened again, and the note is shown again only if
+  // that differs (applyCheck). Until OneNote has answered for it the page
+  // stays `unconfirmed`, and the minute's poll asks again: a confirmation
+  // can fail, or be dropped with the window hidden.
+  property string unconfirmed: ""
+  function confirmPage(path) {
+    root.openPage(path, function(result) {
+      if (result && !result.error) {
+        root.applyCheck(path, result)
+      }
+    })
   }
 
   // A recording is fetched when someone plays it, never with its page: the
@@ -1599,7 +1697,7 @@ LaneProvider {
       cb({ error: "This notebook is shared with you as read-only." })
       return
     }
-    if (!root.rq) {
+    if (!root.rq || !root.drafts) {
       cb({ error: "not ready" })
       return
     }
@@ -1625,13 +1723,47 @@ LaneProvider {
     }
     // The session captures this token with the displayed document. Provider
     // cache changes and discarded load callbacks cannot change a save's base.
-    var payload = JSON.stringify({ title: title, body: body, view: options ? options.view : "",
-                                   resolution: options ? options.resolution : undefined })
+    var view = options ? options.view : ""
+    var draft = JSON.stringify({ title: title, body: body, view: view })
+    var resolution = options ? options.resolution : undefined
     var version = (root.saveVersions[id] || 0) + 1
     root.saveVersions[id] = version
-    root.bodies[id] = { title: title, body: body, editable: true, version: "" }
-    root.rq.enqueue({ key: "page:" + id, mode: "replace", priority: 0, owner: root, flush: true, label: "save" },
-      function(ctx) { root.runScript(["update", id, "-"], payload, ctx) },
+    root.bodies[id] = { title: title, body: body, editable: true }
+    // A save is two steps. The text is first kept on this device (onenote.py,
+    // stage): no request, so it is safe at once, whatever the lane is doing,
+    // and a restart recovers it. Then it is written to the page through the
+    // lane (sendSave). A page's stagings run one at a time and a newer one
+    // replaces one still waiting, as its saves do in the lane.
+    root.drafts.enqueue({ key: "page:" + id, mode: "replace", owner: root, flush: true, label: "stage" },
+      function(ctx) { root.runScript(["stage", id, "-"], draft, ctx) },
+      function(staged, info) {
+        if (!staged) {
+          cb(root.unsentSave(info))
+        } else if (root.pendingDeletes[id]) {
+          // The delete asked for meanwhile carries this save off, as it
+          // supersedes one already waiting in the lane.
+          cb({})
+        } else if (staged.error) {
+          cb(staged)
+        } else {
+          root.sendSave(path, version, view, resolution, cb)
+        }
+      })
+  }
+
+  // Write the staged draft of a page to OneNote. Each save answers how long
+  // the one after it should wait for OneNote's budget to last (onenote.py,
+  // next_save_after), and the lane holds its saves until then
+  // (scheduler.js, held). A newer save replaces a held one, so a page
+  // written steadily costs one save per wait, and the window going away
+  // sends what is held. The budget is the account's, so the wait is too.
+  function sendSave(path, version, view, resolution, cb) {
+    var id = root.idOf(path)
+    root.rq.enqueue({ key: "page:" + id, mode: "replace", priority: 0, owner: root, flush: true,
+                      held: true, label: "save" },
+      function(ctx) {
+        root.runScript(["update", id, "-"], JSON.stringify({ view: view, resolution: resolution }), ctx)
+      },
       function(result, info) {
         if (!result) {
           cb(root.unsentSave(info))
@@ -1641,12 +1773,13 @@ LaneProvider {
           cb(result)
           return
         }
+        if (result.nextSaveAfter > 0) {
+          root.saveHold = Date.now() + result.nextSaveAfter * 1000
+        }
         searchCache.refresh()
         var latest = root.saveVersions[id] === version
         if (latest) {
-          var page = root.pageAt(path)
-          root.bodies[id] = Object.assign({}, result, { editable: true,
-              version: page ? page.modified || "" : "" })
+          root.bodies[id] = Object.assign({}, result, { editable: true })
           root.pages = root.pages.map(function(row) {
             return row.id === id ? Object.assign({}, row, { title: result.title }) : row
           })
@@ -1763,7 +1896,7 @@ LaneProvider {
     pageInventory.serial = Math.max(pageInventory.serial, result.pageListSerial || 0)
     root.pendingPages = root.withoutEntry(root.pendingPages, id)
     delete root.bodies[id]
-    root.bodies[page.id] = Object.assign({}, cached, { view: note.view, version: page.modified || "" })
+    root.bodies[page.id] = Object.assign({}, cached, { view: note.view })
     // A listing can discover the real page before its create response arrives.
     // Replace the draft in place and remove that duplicate, retaining typed text.
     root.pages = root.pages.filter(function(row) { return row.id !== page.id }).map(function(row) {
@@ -1898,25 +2031,21 @@ LaneProvider {
   }
 
   // Polling, on a diet. Every third tick (so once a minute) this asks
-  // OneDrive which section files changed (onenote.py, changes): one request
-  // for every notebook the account owns, and none of OneNote's budget. Only
-  // while the open page's section changed does it ask for the page and list
-  // the section: two requests while the page is unchanged and the section
-  // holds at most a hundred pages. A page that did change also costs its
-  // list levels and the images not cached yet (onenote.py, read_page). A
-  // section OneDrive does not track, in a notebook shared with the account,
-  // is asked for every minute. It used to re-list *every* expanded section —
+  // OneDrive what changed (onenote.py, changes): one request for every
+  // notebook the account owns, one more for the open section of a notebook
+  // shared with it, and none of OneNote's budget. The answer says whether
+  // the open page is due a check: its section changed elsewhere, or this
+  // app's own write to it has had time to show, or nothing follows the
+  // section at all, as in a work or school notebook. Only then does it ask
+  // OneNote for the page and list the section: two requests while the page
+  // is unchanged and the section holds at most a hundred pages. A page that
+  // did change also costs its list levels and the images not cached yet
+  // (onenote.py, read_page). It used to re-list *every* expanded section —
   // up to eleven requests a minute, which is 660 an hour against a budget of
   // 400, so polling alone could exhaust the account. Other sections come
   // back with the periodic listing (which now fetches only what changed) or
   // their menu's Refresh (sectionMenu).
   property int pollTick: 0
-  property var trackedSections: ({})  // section id -> true: OneDrive reports its changes
-  property var changedSections: ({})  // section id -> when OneDrive last reported its file changed (ms)
-  // Graph shows a change up to about a minute and a half after OneDrive
-  // reports it (docs/onenote-changes.md), so a section is checked for this
-  // long after its last change.
-  readonly property int changeSettleMs: 150000
   function poll(currentPath) {
     if (!root.ready || !root.rq) {
       return
@@ -1940,42 +2069,26 @@ LaneProvider {
     if (!mine || root.pendingPages[root.idOf(currentPath)] || root.pendingDeletes[root.idOf(currentPath)]) {
       return
     }
-    root.rq.enqueue({ key: "changes", mode: "dedupe", priority: 1, owner: root, label: "changes" },
-      function(ctx) { root.runScript(["changes"], "", ctx) },
-      function(r) {
-        if (!r) {
-          return
-        }
-        root.noteChanges(r)
-        var page = root.pageAt(currentPath)
-        if (!page || root.sectionChanging(page.sectionId)) {
-          root.checkPage(currentPath, page)
-        }
-      })
-  }
-
-  // An error, a pause or an answer without its two lists leaves every
-  // section untracked until the next answer: each is polled as before.
-  function noteChanges(r) {
-    if (r.error || r.deferred || !(r.tracked instanceof Array) || !(r.changed instanceof Array)) {
-      root.trackedSections = ({})
+    if (root.stale === currentPath) {
+      // Known to have changed: nothing is asked, the host is told again.
+      root.noteChanged(currentPath)
       return
     }
-    var tracked = {}
-    for (var i = 0; i < r.tracked.length; i++) {
-      tracked[r.tracked[i]] = true
+    if (root.unconfirmed === currentPath) {
+      // Opening the page asks OneDrive too, so this minute needs no round.
+      root.confirmPage(currentPath)
+      return
     }
-    var changed = Object.assign({}, root.changedSections)
-    var now = Date.now()
-    for (var j = 0; j < r.changed.length; j++) {
-      changed[r.changed[j]] = now
-    }
-    root.trackedSections = tracked
-    root.changedSections = changed
-  }
-
-  function sectionChanging(sectionId) {
-    return !root.trackedSections[sectionId] || Date.now() - (root.changedSections[sectionId] || 0) < root.changeSettleMs
+    var listed = root.pageAt(currentPath)
+    root.rq.enqueue({ key: "changes", mode: "dedupe", priority: 1, owner: root, label: "changes" },
+      function(ctx) { root.runScript(["changes"].concat(listed ? [listed.sectionId, listed.id] : []), "", ctx) },
+      function(r) {
+        // A round that failed or was put off says nothing of the section:
+        // the page is checked, as it was before OneDrive was asked.
+        if (r && r.check !== false) {
+          root.checkPage(currentPath, root.pageAt(currentPath))
+        }
+      })
   }
 
   function checkPage(path, page) {
@@ -1991,10 +2104,19 @@ LaneProvider {
     }
   }
 
+  // The page on screen is known not to be the one OneNote holds. The host
+  // has been told (noteChanged), and loads the note again only when nothing
+  // is in the way: no edit unsaved, no save or load under way. So it is
+  // told again each minute (poll) until it has (load).
+  property string stale: ""
+
   // Graph does not reliably bump a page's lastModifiedDateTime, so the open
   // page is compared by its text instead.
   function applyCheck(path, r) {
     searchCache.refresh()
+    if (root.unconfirmed === path) {
+      root.unconfirmed = ""
+    }
     var id = root.idOf(path), old = root.bodies[id]
     if (old && old.body === r.body && old.title === r.title && old.editable === r.editable) {
       return
@@ -2002,6 +2124,7 @@ LaneProvider {
     // A poll never changes the active editor's baseline. A subsequent load
     // asks Python for a new view, or restores the persisted recovery draft.
     delete root.bodies[id]
+    root.stale = path
     root.noteChanged(path)
   }
 

@@ -31,6 +31,8 @@ Item {
   id: root
   property bool supportsOverlay: false
   property Item contentHost: root
+  // The application's version, as its host knows it: About shows it.
+  property string version: ""
   // A close under way: the UI is already closed, and the host exits once
   // every accepted write has answered (finishClose). Opening ends it.
   property bool closing: false
@@ -50,6 +52,7 @@ Item {
   // The sidebar folded away behind the view bar's toggle, kept across runs.
   property bool listCollapsed: false
   property bool deleteConfirmOpen: false
+  property bool aboutOpen: false
   // Which page stands in for the workspace, by name — "" while the notes
   // themselves are on screen. A name rather than a flag each, so two pages
   // cannot both believe they are the one being looked at.
@@ -302,6 +305,7 @@ Item {
     root.deleteConfirmOpen = false
     root.rowActionPending = null
     root.promptPending = null
+    root.aboutOpen = false
     root.page = ""
     root.pauseQueues(false)
     // A write that failed while nobody was looking is reported now, once.
@@ -569,7 +573,8 @@ Item {
 
     var q = queueComponent.createObject(root, {
       "domain": key,
-      "paused": !root.opened
+      "paused": !root.opened,
+      "settling": session.locked
     })
     if (!q) {
       console.warn("note-note: could not create a request queue for", key)
@@ -591,6 +596,15 @@ Item {
   function pauseQueues(paused) {
     for (var i = 0; i < root.queueList.length; i++) {
       root.queueList[i].paused = paused
+    }
+  }
+
+  // An operation that holds the open note still is waiting for the accepted
+  // writes, and nothing newer can be typed meanwhile: no lane holds a write
+  // back for a newer one (RequestQueue.qml, settling).
+  function settleQueues(settling) {
+    for (var i = 0; i < root.queueList.length; i++) {
+      root.queueList[i].settling = settling
     }
   }
 
@@ -2142,6 +2156,9 @@ Item {
     if (root.rowActionPending) {
       return rowActionConfirm.handleKey(event)
     }
+    if (root.aboutOpen) {
+      return aboutDialog.handleKey(event)
+    }
     // The name field has the keys it uses; no shortcut runs under it.
     if (root.promptPending) {
       return false
@@ -2566,7 +2583,7 @@ Item {
     id: workspaceActions
     host: root
     blocked: session.locked || lifecycle.busy || root.deleteConfirmOpen || root.rowActionPending !== null
-      || root.promptPending !== null || editor.tools.panelOpen
+      || root.promptPending !== null || root.aboutOpen || editor.tools.panelOpen
   }
 
   Shortcuts.KeybindingRegistry {
@@ -2639,6 +2656,7 @@ Item {
     providerFor: root.providerOf
     versionFor: root.versionOf
     report: root.reportSession
+    onLockedChanged: root.settleQueues(session.locked)
   }
 
   // ── content: lives in the overlay card or the detached window ───────
@@ -2705,6 +2723,7 @@ Item {
         }
         onSettingsRequested: root.openPage("settings")
         onKeysRequested: root.openPage("keys")
+        onAboutRequested: root.aboutOpen = true
         onDetachToggled: root.setDetached(!root.detached)
         onProviderToggled: function(id, enabled) {
           root.setProviderEnabled(id, enabled)
@@ -3069,6 +3088,20 @@ Item {
       onSubmitted: function(name) {
         root.submitPrompt(name)
       }
+    }
+
+    // Over a page as over the notes: it changes neither, and the keyboard
+    // is where it was once it closes.
+    AboutDialog {
+      id: aboutDialog
+      anchors.fill: parent
+      opened: root.aboutOpen
+      z: 10
+      version: root.version
+      accent: root.accent
+      scrim: root.scrim
+      fontFamily: root.interfaceFont
+      onCloseRequested: root.aboutOpen = false
     }
   }
 }

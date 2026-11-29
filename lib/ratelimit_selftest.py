@@ -222,7 +222,7 @@ def test_state_file_is_read_safely(directory, verbose):
         "not UTF-8": lambda path: write(path, b'{"cooldownUntil": 1e12, "pad": "\xff"}'),
         "not an object": lambda path: write(path, b'[{"cooldownUntil": 1e12}]'),
     }
-    empty = {"stamps": [], "holders": [], "cooldownUntil": 0.0}
+    empty = {"stamps": [], "holders": [], "cooldownUntil": 0.0, "usage": {}}
     for name, make in cases.items():
         key = fresh(directory, "unreadable")
         make(ratelimit.state_path(key))
@@ -295,7 +295,7 @@ def test_concurrency(directory, verbose):
     dead = gone.pid
     clock = Clock()
     ratelimit._save(key, ratelimit._State(
-        stamps=[], cooldownUntil=0.0,
+        stamps=[], cooldownUntil=0.0, usage={},
         holders=[[dead, clock.now(), "dead-%d" % i] for i in range(ratelimit.MAX_CONCURRENT)]))
     with ratelimit.slot(key, windows, now=clock.now, sleep=clock.sleep):
         pass
@@ -305,7 +305,7 @@ def test_concurrency(directory, verbose):
     # age, so a crash between the acquire and the release heals on its own.
     clock = Clock()
     ratelimit._save(key, ratelimit._State(
-        stamps=[], cooldownUntil=0.0,
+        stamps=[], cooldownUntil=0.0, usage={},
         holders=[[os.getpid(), clock.now() - ratelimit.STALE_HOLDER - 1, "old-%d" % i]
                  for i in range(ratelimit.MAX_CONCURRENT)]))
     with ratelimit.slot(key, windows, now=clock.now, sleep=clock.sleep):
@@ -447,7 +447,7 @@ def test_background(directory, verbose):
 
     # Every process sees room at startup; only two may actually spend it.
     key = fresh(directory, "background-race")
-    ratelimit._save(key, {"stamps": [time.time()] * 78, "holders": [], "cooldownUntil": 0})
+    ratelimit._save(key, {"stamps": [time.time()] * 78, "holders": [], "cooldownUntil": 0, "usage": {}})
     script = (
         "import sys\n"
         "sys.path.insert(0, %r)\n"
@@ -489,6 +489,130 @@ for i in range(rounds):
         log.append([held_from, time.time()])
 sys.stdout.write(json.dumps(log))
 """
+
+
+def test_usage(directory, verbose):
+    """Every admitted request is counted by the hour under what its process
+    is doing, and for the process itself."""
+    failures = 0
+    key = fresh(directory, "usage")
+    windows = [(60, 100)]
+    clock = Clock(7200.0)
+    before = ratelimit.spent(key)
+    ratelimit.doing("save")
+    for _ in range(3):
+        with ratelimit.slot(key, windows, now=clock.now, sleep=clock.sleep):
+            pass
+    ratelimit.doing("open page!")
+    with ratelimit.slot(key, windows, now=clock.now, sleep=clock.sleep):
+        pass
+    failures += check("requests are counted under what the process is doing",
+                      ratelimit.usage(key, now=clock.now) == {7200: {"save": 3, "open_page_": 1}},
+                      "%r" % ratelimit.usage(key, now=clock.now))
+    failures += check("a process knows what it spent", ratelimit.spent(key) - before == 4)
+    failures += check("a key nothing was asked of has spent nothing", ratelimit.spent("usage-untouched") == 0)
+
+    clock.t += 3600
+    ratelimit.doing("")
+    with ratelimit.slot(key, windows, now=clock.now, sleep=clock.sleep):
+        pass
+    failures += check("each hour is counted apart, and an unnamed process as unnamed",
+                      ratelimit.usage(key, now=clock.now) == {7200: {"save": 3, "open_page_": 1},
+                                                              10800: {ratelimit.UNNAMED: 1}},
+                      "%r" % ratelimit.usage(key, now=clock.now))
+
+    # A deferred or throttled request was never sent, so it is not counted.
+    ratelimit.report_throttle(key, 30, now=clock.now)
+    try:
+        with ratelimit.slot(key, windows, now=clock.now, sleep=clock.sleep):
+            pass
+    except ratelimit.Throttled:
+        pass
+    failures += check("a refused request is not counted",
+                      ratelimit.usage(key, now=clock.now)[10800] == {ratelimit.UNNAMED: 1})
+    ratelimit.clear_throttle(key)
+
+    clock.t += ratelimit.USAGE_HOURS * 3600
+    with ratelimit.slot(key, windows, now=clock.now, sleep=clock.sleep):
+        pass
+    failures += check("hours older than the ledger keeps are dropped",
+                      list(ratelimit.usage(key, now=clock.now)) == [int(clock.t // 3600) * 3600],
+                      "%r" % ratelimit.usage(key, now=clock.now))
+
+    # No caller can grow the state file: past the cap a new name is unnamed.
+    key = fresh(directory, "usage-names")
+    clock = Clock(7200.0)
+    for index in range(ratelimit.MAX_PURPOSES + 3):
+        ratelimit.doing("purpose-%d" % index)
+        with ratelimit.slot(key, windows, now=clock.now, sleep=clock.sleep):
+            pass
+    counts = ratelimit.usage(key, now=clock.now)[7200]
+    failures += check("an hour counts under a bounded number of names",
+                      len(counts) == ratelimit.MAX_PURPOSES and counts[ratelimit.UNNAMED] == 4, "%r" % counts)
+    key = fresh(directory, "usage-long")
+    ratelimit.doing("x" * 200)
+    with ratelimit.slot(key, windows, now=clock.now, sleep=clock.sleep):
+        pass
+    failures += check("a name is bounded",
+                      ratelimit.usage(key, now=clock.now) == {7200: {"x" * ratelimit.MAX_PURPOSE_LENGTH: 1}})
+
+    # A state file from before the ledger, and one holding what this module
+    # never wrote, are read as no usage rather than refused.
+    key = fresh(directory, "usage-old")
+    ratelimit.doing("")
+    write(ratelimit.state_path(key), b'{"stamps": [], "holders": [], "cooldownUntil": 0}')
+    failures += check("a state file without usage has none", ratelimit.usage(key) == {})
+    write(ratelimit.state_path(key), json.dumps({"stamps": [], "holders": [], "cooldownUntil": 0, "usage": {
+        "2": {"save": 2, "bad": -1, "worse": "many", "x" * 99: 1}, "soon": {"save": 1}, "3": ["save"],
+        "\u00b2": {"save": 1}, "9" * 5000: {"save": 1}, "-1": {"save": 1}, "1.5": {"save": 1}}}).encode())
+    failures += check("usage this module did not write is left out",
+                      ratelimit.usage(key, now=Clock(7200.0).now) == {7200: {"save": 2}},
+                      "%r" % ratelimit.usage(key, now=Clock(7200.0).now))
+    with ratelimit.slot(key, windows, now=Clock(7200.0).now, sleep=clock.sleep):
+        pass
+    failures += check("and a request is still admitted and counted beside it",
+                      ratelimit.usage(key, now=Clock(7200.0).now) == {7200: {"save": 2, ratelimit.UNNAMED: 1}},
+                      "%r" % ratelimit.usage(key, now=Clock(7200.0).now))
+    print("usage")
+    print("  %d checks failed" % failures if failures else "  all green")
+    return failures
+
+
+def test_spacing(directory, verbose):
+    """How far apart an operation should be repeated for the budget to last."""
+    failures = 0
+    windows = [(3600, 120)]
+
+    def spaced(stamps, cost=2, now=10000.0, reserve=20, over=windows):
+        key = fresh(directory, "spacing")
+        ratelimit._save(key, {"stamps": stamps, "holders": [], "cooldownUntil": 0, "usage": {}})
+        return ratelimit.spacing(key, over, cost, reserve=reserve, now=lambda: now)
+
+    failures += check("an unused budget spaces nothing", spaced([]) == 0)
+    failures += check("under half the budget nothing is spaced", spaced([9990.0] * 49) == 0)
+    # 50 of the 100 allowed are spent, all ten seconds ago: the 50 left have
+    # to last the 3590 seconds until the first comes back.
+    failures += check("past half, what is left is spread until the window gives requests back",
+                      abs(spaced([9990.0] * 50) - 2 * 3590 / 50) < 1e-9, "%r" % spaced([9990.0] * 50))
+    failures += check("a costlier operation is spaced further",
+                      abs(spaced([9990.0] * 50, cost=5) - 5 * 3590 / 50) < 1e-9)
+    failures += check("an operation that costs nothing is not spaced", spaced([9990.0] * 99, cost=0) == 0)
+    # Requests about to leave the window give the budget back soon.
+    failures += check("a window about to give requests back spaces little",
+                      abs(spaced([6410.0] * 50) - 2 * 10 / 50) < 1e-9, "%r" % spaced([6410.0] * 50))
+    failures += check("with less than one operation left, the wait is for the window",
+                      spaced([9990.0] * 99) == 3590, "%r" % spaced([9990.0] * 99))
+    failures += check("the reserve is left alone", spaced([9990.0] * 105) == 3590)
+    failures += check("stamps outside the window are not counted", spaced([6000.0] * 90) == 0)
+    failures += check("the widest gap of every window is the answer",
+                      abs(spaced([9990.0] * 50, over=[(60, 1000), (3600, 120)]) - 2 * 3590 / 50) < 1e-9)
+    key = fresh(directory, "spacing")
+    ratelimit._save(key, {"stamps": [9990.0] * 60, "holders": [], "cooldownUntil": 0, "usage": {}})
+    ratelimit.spacing(key, windows, 2, now=lambda: 10000.0)
+    failures += check("asking admits nothing", len(read_state(key)["stamps"]) == 60)
+    print("spacing")
+    print("  %d checks failed" % failures if failures else "  all green")
+    return failures
 
 
 def test_hammer(directory, verbose):
@@ -564,6 +688,8 @@ def main():
         total += test_attempt_loop(directory, args.verbose)
         total += test_retry_after(args.verbose)
         total += test_background(directory, args.verbose)
+        total += test_usage(directory, args.verbose)
+        total += test_spacing(directory, args.verbose)
         total += test_hammer(directory, args.verbose)
 
     if FAILURES:

@@ -27,6 +27,7 @@ ApplicationWindow {
     id: workspace
     objectName: "workspace"
     anchors.fill: parent
+    version: Qt.application.version
     onDismissRequested: requestClose()
     onReadyToClose: {
       // The providers are going: a launch from here on is not shown here,

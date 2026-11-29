@@ -55,10 +55,20 @@ lines through the same revision service ([blank lines](onenote-blank-lines.md)):
 exact joins to OneNote's elements, refusals, the page cell join and one
 conditional revision.
 
-`plugins/org.note-note.onenote/changes_selftest.py` covers the changed sections
+`plugins/org.note-note.onenote/changes_selftest.py` covers the changes
 OneDrive reports ([OneNote changes](onenote-changes.md)): which sections are
-tracked, a new or expired cursor, pages kept for the next round, cursors that
-are not a Graph drive delta, and rounds that pause or fail.
+tracked or watched, a new or expired cursor, pages kept for the next round,
+cursors that are not a Graph drive delta, a shared section's change marker,
+and rounds that pause or fail. Its ledger cases run on a clock the test
+holds: a change from elsewhere, the one check owed after this app's own
+write, saves that keep coming, and a ledger that has not looked lately.
+
+`plugins/org.note-note.onenote/kept_pages_selftest.py` opens, checks and saves
+a page through the provider's commands with OneDrive's reports scripted
+beside it: a kept page opens without a request while its section is quiet
+and is read again when it changed, a save keeps the note it wrote and one
+that fails partway keeps none, and what is kept is bounded and the
+account's own.
 
 `plugins/org.note-note.onenote/list_edits_selftest.py` checks native list moves,
 preserved item and text identities, detached historical containers, duplicate
@@ -456,6 +466,7 @@ python3 plugins/org.note-note.sticky/selftest.py      # a cut note opens read-on
 python3 plugins/org.note-note.onenote/selftest.py     # which writes may be run again
 python3 lib/notemerge/selftest.py         # shared merging and recovery storage
 python3 plugins/org.note-note.onenote/merge_selftest.py # concurrent edits, conflicts and OneNote saves
+python3 plugins/org.note-note.onenote/kept_pages_selftest.py # pages kept on the device, and when they are read again
 python3 plugins/org.note-note.onenote/order_selftest.py # section order: the OneDrive download, its limits and the join
 python3 services/microsoft/selftest.py    # 5xx and 401 classification, downloads, the account id
 ```
@@ -631,7 +642,32 @@ export NOTE_NOTE_MS_TOKEN=$HOME/.local/state/omarchy/note-note-ms-onenote.json
 python3 plugins/org.note-note.onenote/onenote.py list --cached
 python3 plugins/org.note-note.onenote/onenote.py page "<id>"
 # Use the exact "view" returned by page; it identifies the editing baseline.
-echo '{"title":"t","view":"<returned-view>","body":"x"}' | python3 plugins/org.note-note.onenote/onenote.py update "<id>" -
+# A save is two steps: the text is staged on this device, then written.
+echo '{"title":"t","view":"<returned-view>","body":"x"}' | python3 plugins/org.note-note.onenote/onenote.py stage "<id>" -
+echo '{}' | python3 plugins/org.note-note.onenote/onenote.py update "<id>" -
+```
+
+### Where the budget goes
+
+Every request a script is admitted for is counted in its rate key's state
+file, by the hour and under the command that asked, for two days
+(`lib/ratelimit.py`, `usage`). To see where OneNote's 350 an hour went:
+
+```bash
+python3 plugins/org.note-note.onenote/onenote.py usage
+# {"graph-onenote": {"2026-11-29T14:00Z": {"update": 42, "page": 9, "check": 6, "list-step": 3, ...}},
+#  "graph-onenote-drive": {...}, "onenote-web": {...}}
+```
+
+`update` is saves, `page` pages opened by reading them, `check` the checks of
+the open page, `list` and `list-step` the listing, `search-step` the content
+index and `changes` the rounds asked of OneDrive. It asks nothing of
+Microsoft and needs no sign-in. For an installed Flatpak the files are under
+the app's own cache, so point the script there:
+
+```bash
+XDG_CACHE_HOME=~/.var/app/io.github.andreivinca.note-note/cache \
+  python3 plugins/org.note-note.onenote/onenote.py usage
 ```
 
 Rules when a real account is involved:
@@ -670,7 +706,11 @@ With the shell running, and the OneNote tab open:
 2. Write a `cooldownUntil` as above, then `onenote.py page <id>`: structured
    throttled JSON, no network touched, under a second.
 3. In the app, type through the debounce: **one** save sequence per settle,
-   and `$C debugState ""` shows `saving` returning to false.
+   and `$C debugState ""` shows `saving` returning to false. Each settle
+   stages the text at once (`queues` lists `onenote-drafts` beside the lane);
+   with more than half the hour's budget spent, the save that follows is
+   held, `saving` stays true until it is sent, and hiding the window sends
+   it at once.
 4. Delete the open page while a save is queued — the delete supersedes the
    save, no resurrection, and both callbacks are answered.
 5. Close the overlay during a synthetic cooldown and reopen it: the write is

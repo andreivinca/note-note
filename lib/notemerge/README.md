@@ -46,6 +46,9 @@ with MergeStore(state_directory, provider_id, account_id, page_id) as journal:
 # Before an actual save, using that same editing view:
 with MergeStore(state_directory, provider_id, account_id, page_id) as journal:
     journal.stage(view, local_note)
+
+# The save itself, at once or later, in the same process or another:
+with MergeStore(state_directory, provider_id, account_id, page_id) as journal:
     remote = fetch_note()
     result = journal.prepare(remote, resolution)
     if result["conflict"]:
@@ -55,6 +58,16 @@ with MergeStore(state_directory, provider_id, account_id, page_id) as journal:
         saved = journal.commit(result["note"])
         return_saved_note(saved)
 ```
+
+Staging and saving are separate steps, and need not be one process.
+`stage()` keeps the editor's text on the device and asks nothing of the
+backend, so an adapter whose saves are rationed can stage at once and write
+later: OneNote does (`onenote.py stage`, then `update`). `staged()` is the
+note waiting to be written, or None. A save that finds nothing staged was
+overtaken: an earlier save of the same note started late and wrote the
+newer text. `committed(view)` then answers the note as that commit left it,
+under a new view, without a request, keeping the `view` the editor still
+saves from.
 
 The adapter must validate representability and use conditional writes when
 its backend supports them. On a version mismatch, fetch and merge again;

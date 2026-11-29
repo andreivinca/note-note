@@ -103,7 +103,10 @@ Item {
   ProcessRunner { id: scriptRunner }
   readonly property bool busy: scriptRunner.active > 0
   // One provider to a lane, so the lane's accepted writes are this one's.
-  readonly property bool writeBusy: lane.rq ? lane.rq.writeDepth > 0 : false
+  // A provider that accepts a write before handing it to the lane says so
+  // in `writingAside`, and it counts as busy from then on.
+  property bool writingAside: false
+  readonly property bool writeBusy: lane.writingAside || (lane.rq ? lane.rq.writeDepth > 0 : false)
 
   function runScript(args, payload, ctx) {
     lane.runProcess(scriptRunner, args, payload || undefined, function(result) { ctx.done(result) })

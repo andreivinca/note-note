@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from notemerge import (  # noqa: E402
-    AmbiguousAlignment, DraftOwnedByAnotherView, MergeStore, StaleRemote, align, merge_note,
+    AmbiguousAlignment, DraftOwnedByAnotherView, MergeRefused, MergeStore, StaleRemote, align, merge_note,
 )
 
 
@@ -425,6 +425,47 @@ class StoreTests(unittest.TestCase):
             # The next read builds on the backend's own copy.
             opened = store.open(note("new body", "Old title"))
             self.assertFalse(opened.get("recovered"))
+
+    def test_the_staged_note_is_the_newest_handed_over_until_it_is_committed(self):
+        with self.store() as store:
+            self.assertIsNone(store.staged())
+            view = store.open(note("old"))["view"]
+            store.stage(view, note("first"))
+            store.stage(view, note("second"))
+        with self.store() as store:
+            self.assertEqual(store.staged(), note("second"))
+            store.prepare(note("old"))
+            store.commit(note("second"))
+            self.assertIsNone(store.staged())
+
+    def test_a_save_with_nothing_staged_answers_the_last_commit_under_a_new_view(self):
+        with self.store() as store:
+            with self.assertRaises(MergeRefused):
+                store.committed("no view yet")
+            view = store.open(note("old"))["view"]
+            store.stage(view, note("ours"))
+            store.prepare(note("old\n\ntheirs"))
+            saved = store.commit(note("ours\n\ntheirs"))
+        with self.store() as store:
+            again = store.committed(view)
+            self.assertEqual((again["title"], again["body"]), (saved["title"], saved["body"]))
+            self.assertNotIn(again["view"], (view, saved["view"]))
+            # The view is one the editor can save from next.
+            store.stage(again["view"], note("ours\n\ntheirs\n\nmore"))
+            self.assertEqual(store.staged()["body"], "ours\n\ntheirs\n\nmore")
+
+    def test_the_editors_view_outlives_any_number_of_saves_answered_from_the_last_commit(self):
+        # The editor saves on from the view it loaded under until it shows
+        # another note: no answer may cost it that view.
+        with self.store() as store:
+            view = store.open(note("old"))["view"]
+            store.stage(view, note("ours"))
+            store.prepare(note("old"))
+            store.commit(note("ours"))
+            for _ in range(40):
+                store.committed(view)
+            store.stage(view, note("ours and more"))
+            self.assertEqual(store.staged()["body"], "ours and more")
 
     def test_invalid_baseline_and_corrupt_journal_are_not_overwritten(self):
         with self.store() as store:

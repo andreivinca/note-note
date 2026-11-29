@@ -698,7 +698,7 @@ def test_background_admission_leaves_foreground_available(verbose):
     key = "graph-background-test"
     before = msgraph.settings
     msgraph.settings = msgraph.Settings(rate_key=key, rate_windows=[(60, 5), (3600, 7)])
-    msgraph.ratelimit._save(key, {"stamps": [time.time()] * 3, "holders": [], "cooldownUntil": 0})
+    msgraph.ratelimit._save(key, {"stamps": [time.time()] * 3, "holders": [], "cooldownUntil": 0, "usage": {}})
     try:
         with scripted(endpoint):
             try:

@@ -152,7 +152,7 @@ class Files(unittest.TestCase):
         with patch.object(fileio.os, "fsync", wraps=os.fsync) as fsync:
             provider_io.save_private(str(target), {"k": 1})
             with patch.dict(os.environ, {"NOTE_NOTE_RATE_DIR": str(base / "rate")}):
-                ratelimit._save("key", ratelimit._State(stamps=[], cooldownUntil=0.0, holders=[]))
+                ratelimit._save("key", ratelimit._State(stamps=[], cooldownUntil=0.0, holders=[], usage={}))
         self.assertEqual(fsync.call_count, 2)
         self.assertEqual(json.loads(target.read_text()), {"k": 1})
         self.assertEqual(target.stat().st_mode & 0o777, 0o600)

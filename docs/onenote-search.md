@@ -41,8 +41,9 @@ attachment-content search.
 ## Refresh and request usage
 
 - Successful page reads and saves update the cached text without another
-  request: opening a note, its once-a-minute check and a save each record the
-  page as read. New pages are added and confirmed deletions remove their text.
+  request: a page read to open it, a check of the open page and a save each
+  record the page as read. A page opened from the copy kept on this device
+  ([OneNote changes](onenote-changes.md)) is not read, and records nothing. New pages are added and confirmed deletions remove their text.
   Saves index the validated merged page, including remote edits. An unresolved
   local conflict leaves the index at the fetched remote version. The search
   cache never changes the editor's merge baseline.

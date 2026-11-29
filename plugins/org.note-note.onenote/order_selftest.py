@@ -11,6 +11,11 @@ import unittest
 import urllib.error
 from unittest.mock import patch
 
+# Private state and cache, set before the provider is imported: no test reads
+# or writes the user's own.
+WORK = tempfile.TemporaryDirectory(prefix="note-note-onenote-order-")
+os.environ["NOTE_NOTE_STATE_DIR"] = WORK.name + "/state"
+os.environ["NOTE_NOTE_CACHE_DIR"] = WORK.name + "/cache"
 import onenote  # noqa: F401 -- establishes the provider's shared library paths
 import section_order as order
 import toc

@@ -21,9 +21,15 @@ cold listing runs at full speed and only a genuinely heavy hour is paced. A
 separate **concurrency** cap bounds how many requests one key may have in
 flight across every process at once — Microsoft allows five per app+user.
 
+The same file says where a budget went (`usage`): every admitted request is
+counted by the hour under what its process was doing, as the script named it
+(`doing`). And it says how far apart an operation that costs requests should
+be repeated for what is left to last (`spacing`).
+
 Standard library and the lib/ modules beside it, importable by an external provider:
 
     import ratelimit
+    ratelimit.doing("save")
     with ratelimit.slot("my-api", [(60, 100)]):
         ...one request...
 """
@@ -33,6 +39,7 @@ import fcntl
 import json
 import math
 import os
+import re
 import time
 import uuid
 
@@ -78,6 +85,19 @@ MAX_STAMPS = 5000
 # 1). MAX_STAMPS timestamps is about 100 KB of JSON, so anything past this is
 # not a state file we wrote and is not worth parsing to find out.
 MAX_STATE_BYTES = 256 * 1024
+# The hours of use kept (`usage`): two days answer where a day's budget went.
+USAGE_HOURS = 48
+# The names one hour counts under, UNNAMED among them, each at most this
+# long. A script names a handful; past this a request is counted as UNNAMED,
+# so no caller can grow the state file.
+MAX_PURPOSES = 32
+MAX_PURPOSE_LENGTH = 32
+UNNAMED = "unnamed"
+# An hour of use is kept under the count of hours since the epoch.
+HOUR_KEY = re.compile(r"[0-9]{1,10}")
+# While less than this share of a window is spent, nothing is spaced out
+# (`spacing`): light use is never slowed.
+FREE_SHARE = 0.5
 
 
 class Throttled(Exception):
@@ -108,6 +128,27 @@ class Deferred(Exception):
         super().__init__("background work deferred for %.1fs" % self.retry_after)
 
 
+# ---------------------------------------------------------------- this process
+
+# A process is one operation (the host spawns one per job), so what it is
+# doing is said once, and every request it is admitted for counts under it.
+_purpose = UNNAMED
+# key -> the requests this process has been admitted for.
+_spent = {}
+
+
+def doing(purpose):
+    """Name what this process is doing: its requests are counted under it
+    (`usage`). Called once, by the script's entry point."""
+    global _purpose
+    _purpose = _safe(purpose)[:MAX_PURPOSE_LENGTH] if purpose else UNNAMED
+
+
+def spent(key):
+    """The requests this process has been admitted for under `key`."""
+    return _spent.get(key, 0)
+
+
 # ---------------------------------------------------------------- state files
 
 def _dir():
@@ -130,7 +171,7 @@ class _State(dict):
 
 
 def _load(key):
-    st = _State(stamps=[], holders=[], cooldownUntil=0.0)
+    st = _State(stamps=[], holders=[], cooldownUntil=0.0, usage={})
     # Read the one bounded way (provider_io.load_json over lib/readfile.py,
     # docs/security.md rules 1 and 9): cap+1 bytes once, never through a
     # symlink, and never waiting on a FIFO — this runs under the key's flock,
@@ -148,14 +189,32 @@ def _load(key):
     cd = raw.get("cooldownUntil")
     if isinstance(cd, (int, float)) and math.isfinite(cd):
         st["cooldownUntil"] = float(cd)
+    usage = raw.get("usage")
+    if isinstance(usage, dict):
+        st["usage"] = _read_usage(usage)
     return st
+
+
+def _read_usage(usage):
+    """The hours of use a state file holds, each {purpose: count}: only what
+    this module could have written, the newest USAGE_HOURS of it."""
+    hours = {}
+    for hour, counts in usage.items():
+        if not isinstance(hour, str) or not HOUR_KEY.fullmatch(hour) or not isinstance(counts, dict):
+            continue
+        kept = {name: count for name, count in counts.items()
+                if isinstance(name, str) and len(name) <= MAX_PURPOSE_LENGTH and type(count) is int and count > 0}
+        if kept:
+            hours[hour] = dict(list(kept.items())[:MAX_PURPOSES])
+    return {hour: hours[hour] for hour in sorted(hours, key=int)[-USAGE_HOURS:]}
 
 
 def _save(key, st):
     d = _dir()
     os.makedirs(d, mode=0o700, exist_ok=True)
     fileio.write_atomic(state_path(key), json.dumps({"stamps": st["stamps"], "holders": st["holders"],
-                                                    "cooldownUntil": st["cooldownUntil"]}), mode=0o600)
+                                                    "cooldownUntil": st["cooldownUntil"],
+                                                    "usage": st["usage"]}), mode=0o600)
 
 
 @contextlib.contextmanager
@@ -257,6 +316,18 @@ def window_wait(stamps, windows, t):
     return wait
 
 
+def _count(key, st, t):
+    """Count one admitted request: for this process (`spent`), and in the
+    key's hours of use under what the process is doing (`usage`)."""
+    _spent[key] = _spent.get(key, 0) + 1
+    hour = int(t // 3600)
+    counts = st["usage"].setdefault(str(hour), {})
+    named = len(counts) - (UNNAMED in counts)
+    name = _purpose if _purpose in counts or named < MAX_PURPOSES - 1 else UNNAMED
+    counts[name] = counts.get(name, 0) + 1
+    st["usage"] = {kept: st["usage"][kept] for kept in st["usage"] if int(kept) > hour - USAGE_HOURS}
+
+
 def _acquire(key, windows, now, sleep, reserve=0):
     deadline = now() + PACE_TIMEOUT
     token = "%d-%s" % (os.getpid(), uuid.uuid4().hex[:8])
@@ -272,6 +343,7 @@ def _acquire(key, windows, now, sleep, reserve=0):
             concurrency = MAX_CONCURRENT - 1 if reserve else MAX_CONCURRENT
             if wait <= 0 and len(st["holders"]) < concurrency:
                 st["stamps"].append(t)
+                _count(key, st, t)
                 st["holders"].append([os.getpid(), t, token])
                 st.dirty = True
                 return token
@@ -355,6 +427,45 @@ def background_delay(key, windows, reserve=20, now=time.time):
         t = now()
         limits = [(span, max(1, budget - reserve)) for span, budget in windows]
         return max(0.0, st["cooldownUntil"] - t, window_wait(st["stamps"], limits, t))
+
+
+def spacing(key, windows, cost, reserve=20, now=time.time):
+    """How many seconds apart an operation costing `cost` requests should be
+    repeated for `key`'s budget to last: 0 while there is plenty.
+
+    While less than FREE_SHARE of a window is spent the answer is 0. Past
+    that, what is left has to last until the window gives requests back,
+    which is when its oldest stamp leaves it: the operations are spread
+    evenly over that time. `reserve` requests are left out of the count, for
+    whatever else the budget is for. With less than one operation left, the
+    answer is that time itself.
+
+    This admits nothing and records nothing: the caller repeats its
+    operation no sooner, and every request still goes through `slot`.
+    """
+    if cost <= 0:
+        return 0.0
+    with _locked(key) as st:
+        t = now()
+        gap = 0.0
+        for span, budget in windows:
+            inside = sorted(s for s in st["stamps"] if s > t - span)
+            allowed = budget - reserve
+            if allowed <= 0 or len(inside) < allowed * FREE_SHARE:
+                continue
+            returning = inside[0] + span - t
+            left = allowed - len(inside)
+            gap = max(gap, returning if left < cost else cost * returning / left)
+        return gap
+
+
+def usage(key, now=time.time):
+    """Where `key`'s budget went: {hour: {purpose: requests}} for the last
+    USAGE_HOURS hours that saw any, each hour named by the epoch second it
+    began at and each purpose as its process named it (`doing`)."""
+    with _locked(key) as st:
+        oldest = int(now() // 3600) - USAGE_HOURS
+        return {int(hour) * 3600: dict(counts) for hour, counts in st["usage"].items() if int(hour) > oldest}
 
 
 def retry_after_of(headers):

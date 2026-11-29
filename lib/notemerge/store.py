@@ -133,6 +133,11 @@ class MergeStore:
                                "local": self.note(local)}
         self._persist()
 
+    def staged(self):
+        """The note staged for saving, or None when nothing is."""
+        draft = self._state["draft"]
+        return self.note(draft["local"]) if draft else None
+
     def prepare(self, remote, resolution=None):
         self.check_remote(remote)
         draft = self._state["draft"]
@@ -170,6 +175,18 @@ class MergeStore:
         token = self._view(saved, protected=draft["view"])
         self._persist()
         return dict(saved, view=token)
+
+    def committed(self, view):
+        """The note as the last commit left it, under a new view: the answer
+        for a save that finds nothing staged, because an earlier save already
+        wrote its text. `view` is the one the asking editor holds, and goes
+        on saving from until it shows this note: it is kept, as a commit
+        keeps the view it saved."""
+        if self._state["expected"] is None:
+            raise MergeRefused("nothing is staged to save; reopen the note")
+        token = self._view(self._state["expected"], protected=view)
+        self._persist()
+        return dict(self.note(self._state["expected"]), view=token)
 
     def withdraw(self):
         """Give up the intent still staged after a commit of some fields: the

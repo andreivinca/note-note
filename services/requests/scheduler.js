@@ -20,6 +20,16 @@
 //             does not.
 //   runWhenPaused  explicit background work that continues while hidden.
 //             It remains a read: cancellation and write-draining are separate.
+//   held      a job that waits for the lane's hold (`holdUntil`, a
+//             wall-clock ms its owner moves as the backend answers) before it
+//             runs, so that a newer one of its key can replace it meanwhile:
+//             a save spaced from the last, to spare the budget. The hold is
+//             read when the job could run, not when it was queued, so a save
+//             queued behind one in flight waits out what that one asked for.
+//             The hold ends when nothing newer can come: while the lane is
+//             paused, the window being hidden, and while it is `settling`,
+//             the host waiting for the accepted writes with the note held
+//             still.
 //
 // ES5 only: this is the QML engine (docs/engine-notes.md).
 
@@ -41,8 +51,10 @@ function makeState() {
     owners: [],          // owner objects, for the round-robin (index, not identity)
     lastRun: {},         // owner index -> the seq it last dispatched at
     cooldownUntil: 0,    // wall-clock ms: the whole lane is parked until then
+    holdUntil: 0,        // wall-clock ms: held jobs wait until then
     throttles: 0,        // consecutive throttles, for THROTTLE_BACKOFF
-    paused: false
+    paused: false,
+    settling: false      // the accepted writes are being waited on: no hold
   }
 }
 
@@ -86,6 +98,7 @@ function enqueue(state, opts) {
     ownerId: ownerIndex(state, opts.owner),
     flush: opts.flush === true,
     runWhenPaused: opts.runWhenPaused === true,
+    held: opts.held === true,
     label: opts.label || opts.key || "",
     start: opts.start || null,
     settled: opts.settled ? [opts.settled] : [],
@@ -128,6 +141,11 @@ function beats(state, a, b) {
   return a.id < b.id                 // then simply whoever asked first
 }
 
+// Whether a job is still waiting out the lane's hold.
+function holding(state, job, nowMs) {
+  return job.held && !state.paused && !state.settling && state.holdUntil > nowMs
+}
+
 // The next job to dispatch, or null. opts: { concurrency }.
 function nextRunnable(state, nowMs, opts) {
   var concurrency = Math.max(1, (opts && opts.concurrency) || 1)
@@ -156,7 +174,7 @@ function nextRunnable(state, nowMs, opts) {
     if (state.paused && !job.flush && !job.runWhenPaused) {
       continue
     }
-    if (job.notBefore > nowMs) {
+    if (job.notBefore > nowMs || holding(state, job, nowMs)) {
       continue
     }
     // A background job never takes the last slot, so an interactive one never
@@ -310,9 +328,10 @@ function wakeAt(state, nowMs) {
   }
   var at = 0
   for (var i = 0; i < state.jobs.length; i++) {
-    var nb = state.jobs[i].notBefore
-    if (nb > nowMs && (at === 0 || nb < at)) {
-      at = nb
+    var job = state.jobs[i]
+    var due = Math.max(job.notBefore, holding(state, job, nowMs) ? state.holdUntil : 0)
+    if (due > nowMs && (at === 0 || due < at)) {
+      at = due
     }
   }
   return at

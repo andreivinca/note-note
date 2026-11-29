@@ -36,7 +36,10 @@ community marketplace at <https://omarchyplugins.com>.
    sidebar, same editor, same shortcuts.
 5. **Online notes stay online.** Remote notes are read and written through
    their API. On-demand caches and private merge/recovery snapshots support
-   editing; the app does not mirror entire remote notebooks.
+   editing; the app does not mirror entire remote notebooks. A OneNote page
+   that was opened is kept on this device and shown again without a request
+   while OneDrive vouches that it has not changed, and never in place of
+   asking when it may have.
 6. **Extensible by other people.** A provider is a folder with a
    `Provider.qml`; a `git clone` into the providers directory is an install.
 7. **Honest about limits.** When something cannot be represented (an image, a
@@ -52,9 +55,11 @@ community marketplace at <https://omarchyplugins.com>.
   page before saving and uses the shared Python three-way merge library.
   Overlapping edits pause saving for review, and its staged drafts survive
   restarting the shell. Other providers can opt into the same library.
-  A draft is staged when its Python save job starts; typing still waiting
-  for autosave or the request queue remains in memory. There is no background
-  replay of offline notebooks. See [shared merging](../lib/notemerge/README.md)
+  A OneNote draft is staged on this device as soon as the editor hands it
+  over, before its save waits for anything: typing still waiting for autosave
+  remains in memory. The save itself may then wait its turn, spaced from the
+  last one so the hour's requests last, and the note reads as unsaved until
+  OneNote has it. There is no background replay of offline notebooks. See [shared merging](../lib/notemerge/README.md)
   for recovery and concurrency limits.
 - **Not an Obsidian/Notion replacement.** No backlinks, graph view, tags,
   databases, templates or plugins-inside-the-plugin.

@@ -211,6 +211,15 @@ truncated and counted as complete. Search does not load image or attachment
 resources, execute HTML, or follow links. Indexing reads page HTML through
 the existing bounded Graph transport and OneNote permission.
 
+The pages opened in OneNote are kept the same way, one file each under
+`~/.cache/omarchy/note-note-onenote-pages/`: the note's title and Markdown as
+last read or saved, at most 500 pages, 4 MiB each and 64 MiB together,
+pruned oldest first. A kept page is read with its cap, is the signed-in
+account's alone (`cacheSession`), and is removed with the account's other
+caches at sign-out. It is shown only while its pictures are still in the
+image cache, and never in place of asking OneNote when OneDrive reports its
+section changed ([OneNote changes](onenote-changes.md)).
+
 The cache uses `save_private` (0600 atomic replacement) and a separate
 0600 `flock` file for transactions between provider processes. A random
 `cacheSession` in the provider's token file scopes the text, listing and

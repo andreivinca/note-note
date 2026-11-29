@@ -13,6 +13,11 @@ import unittest
 import urllib.error
 from unittest.mock import Mock, patch
 
+# Private state and cache, set before the provider is imported: no test reads
+# or writes the user's own.
+WORK = tempfile.TemporaryDirectory(prefix="note-note-onenote-page-order-")
+os.environ["NOTE_NOTE_STATE_DIR"] = WORK.name + "/state"
+os.environ["NOTE_NOTE_CACHE_DIR"] = WORK.name + "/cache"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import onenote  # noqa: E402
 import page_order as ordering  # noqa: E402

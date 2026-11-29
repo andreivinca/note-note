@@ -585,8 +585,10 @@ Component.onDestruction: { if (services && services.requests) services.requests.
 
 A lane exposes `depth`, `writeDepth` (the accepted writes among them, which a
 close and a settings change wait on), `cooling`, `cooldownRemaining`, `paused`
-(the host sets it while the window is hidden) and the signal `updated()`,
-plus:
+(the host sets it while the window is hidden), `settling` (the host sets it
+while an operation holds the open note still and waits for the accepted
+writes), `holdUntil` (yours to set: see `held` below) and the signal
+`updated()`, plus:
 
 ```qml
 var handle = rq.enqueue(opts, start, settled)   // handle.cancel(), handle.promote()
@@ -604,6 +606,7 @@ a section the user just unfolded, say — and does nothing once it runs.
 | `owner` | your provider, for `cancelOwner` and for the round-robin that stops one provider starving another |
 | `flush` | this is a **write**. Writes keep draining while the window is hidden; ordinary reads do not |
 | `runWhenPaused` | explicit background work such as content indexing may run while the window is hidden. It remains cancellable read work and still obeys priority and service cooldowns |
+| `held` | this job waits for the lane's `holdUntil` (wall-clock ms) before it runs, so that a newer one of its key can `replace` it meanwhile: a save spaced from the last one, for a backend whose requests are rationed. Set `rq.holdUntil` as your backend answers how long the next write should wait; it is read when the job could run, so a save queued behind one in flight waits out what that one asked for. The hold ends whenever nothing newer can come: while the lane is `paused`, the window being hidden, and while it is `settling`, so a row action or a settings change never waits out a hold. A provider that puts a request of its own off until its writes are done ends its hold for as long (OneNote, `afterWrites`) |
 | `label` | a word for warnings |
 
 `start(ctx)` begins the work and calls `ctx.done(result)` **exactly once** — a
@@ -615,6 +618,14 @@ second call is ignored, so a script that answers twice cannot double-deliver.
 exactly once** — delivered, superseded, or cancelled. `result` is `null` when
 the job never ran (superseded or cancelled); handle that case, because a
 provider that never hears back is a note that silently did not save.
+
+A lane need not be for a backend. OneNote keeps a second one,
+`onenote-drafts`, for the step of a save that asks nothing of OneNote
+(keeping the text on the device before it is written to the page): the same
+ordering, replacing and exactly-once answers, with no budget behind it and
+nothing that parks it. A built-in provider that accepts writes outside its
+own lane this way sets `writingAside` (`LaneProvider.qml`) while it has any,
+so its `writeBusy` counts them.
 
 **The result decides what happens next.** `ctx.done()` is given whatever the
 script printed, and the lane reads one field of it:
@@ -670,7 +681,7 @@ service on its own. Pick your own key; these are the built-ins'.
 | key | used by | windows |
 |---|---|---|
 | `graph-onenote` | `onenote.py`'s OneNote API requests, images included | (60s, 100) and (3600s, 350) — Microsoft allows 120/min and 400/hr per app+user |
-| `graph-onenote-drive` | `onenote.py`'s OneDrive requests: a section's file and its preview, a shared notebook's item, the changed sections ([OneNote changes](onenote-changes.md)); `msgraph.budget_for` routes them by path | (60s, 100) and (3600s, 350) — OneDrive's own limits apply, not OneNote's |
+| `graph-onenote-drive` | `onenote.py`'s OneDrive requests: a section's file and its preview, a shared notebook's item, the changed sections and a shared section's change marker ([OneNote changes](onenote-changes.md)); `msgraph.budget_for` routes them by path | (60s, 100) and (3600s, 350) — OneDrive's own limits apply, not OneNote's |
 | `onenote-web` | OneNote's web revision service (`services/microsoft/onenote_web.py`): list levels and edits, blank lines, page order | (60s, 100) and (3600s, 350) — Microsoft publishes no limit, so it is held to OneNote's |
 | `graph-onenote-section-order` | optional OneDrive metadata | (60s, 30) and (3600s, 180); throttles fall back to alphabetical sections without parking the normal note lane |
 | `graph-mail` | `sticky.py` | (60s, 240) — politeness; mailbox limits are far higher |
@@ -701,6 +712,22 @@ waits out instead. Two layers, one wait, never both.
 except ratelimit.Throttled as t:
     fail("rate limited", kind="throttled", retry_after=t.retry_after)
 ```
+
+The same state file says where a budget went. A script names what its
+process is doing once, `ratelimit.doing("save")`, and every request it is
+admitted for is counted under that name, by the hour, for two days:
+`ratelimit.usage(key)` answers `{hour: {name: requests}}`. OneNote counts
+each run under its command, and `onenote.py usage` prints its three budgets
+that way ([testing](testing.md#where-the-budget-goes)). A process that names
+nothing is counted as `unnamed`.
+
+And it says how far apart to repeat an operation that costs requests:
+`ratelimit.spacing(key, windows, cost)` is 0 while less than half of every
+window is spent, and past that the seconds that spread what is left, less a
+reserve, until the window gives requests back. `ratelimit.spent(key)` is
+what this process has been admitted for, which is what its operation cost.
+OneNote answers every save with that wait, and its lane holds the next save
+for it (`held`, above).
 
 ### `services.microsoft`
 

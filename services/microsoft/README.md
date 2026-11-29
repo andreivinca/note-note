@@ -31,6 +31,7 @@ below are that page's.
 | Graph `/me/mailFolders/notes/messages`, `/me/messages/{id}` | Sticky Notes: list, create, update, delete | `sticky.py` | `graph-mail` |
 | Graph `/me/onenote/notebooks` (with `getRecentNotebooks`), `/sections`, `/sectionGroups`, `/pages`, `/pages/{id}/content`, `/resources/{id}/$value` | OneNote: list notebooks, groups, sections and pages; read, create, update and delete pages; make sections and groups; fetch pictures and recordings | `onenote.py`, `notebook_inventory.py` | `graph-onenote` |
 | Graph `/me/drive/root/delta` | Which sections changed: OneNote has no change feed of its own ([OneNote changes](../../docs/onenote-changes.md)) | `section_changes.py` | `graph-onenote-drive` |
+| Graph `/drives/{d}/items/{i}?$select=id,eTag,cTag` | Whether the open section of a notebook shared with the account changed: its file's change marker, in its owner's drive, which the account's own delta does not follow | `section_changes.py` | `graph-onenote-drive` |
 | Graph `/shares/u!{link}/driveItem` | A shared personal notebook's package, when Graph's notebook list leaves it out | `notebook_inventory.py` | `graph-onenote-drive` |
 
 ## Workarounds

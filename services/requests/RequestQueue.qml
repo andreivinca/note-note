@@ -29,6 +29,13 @@ Item {
   property int concurrency: 3
   // Hidden window: ordinary reads stop; writes and opted-in background work run.
   property bool paused: false
+  // Until when (wall-clock ms) the jobs queued as `held` wait, so that a
+  // newer one of their key can replace them: the lane's owner moves it as
+  // its backend says how far apart its writes should be (scheduler.js).
+  property real holdUntil: 0
+  // The host is waiting for the accepted writes, with the note held still:
+  // nothing newer is coming, so no write is held meanwhile.
+  property bool settling: false
 
   // What the lane holds, as properties: a binding cannot see inside the
   // scheduler's state object, so bump() publishes these on every change to
@@ -50,7 +57,7 @@ Item {
   // enqueue(opts, start, settled) -> handle { cancel(), promote() }
   //
   //   opts:     { key, mode: "append"|"replace"|"dedupe", priority: 0|1,
-  //               owner, flush: bool, runWhenPaused: bool, label }
+  //               owner, flush: bool, runWhenPaused: bool, held: bool, label }
   //   start:    function(ctx) — begin the work, and call ctx.done(result)
   //             exactly once. A second call is ignored, so a process that
   //             answers twice cannot double-deliver.
@@ -69,7 +76,8 @@ Item {
     var o = opts || {}
     var r = Scheduler.enqueue(root.queue, {
       key: o.key, mode: o.mode, priority: o.priority, owner: o.owner,
-      flush: o.flush, runWhenPaused: o.runWhenPaused, label: o.label, start: start, settled: waiter })
+      flush: o.flush, runWhenPaused: o.runWhenPaused, held: o.held, label: o.label,
+      start: start, settled: waiter })
     if (r.superseded) {
       root.answer(r.superseded, null, { superseded: true, cancelled: false,
                                         attempts: r.superseded.attempts })
@@ -161,20 +169,26 @@ Item {
       return
     }   // a start() answered inline
     root.pumping = true
+    // The time nothing more was found to run at is the time the wake is
+    // set from: a job due between two readings of the clock would be
+    // neither run nor woken for.
+    var now = Date.now()
     try {
       do {
         root.pumpAgain = false
         var opts = { concurrency: Math.max(1, root.concurrency) }
-        var job = Scheduler.nextRunnable(root.queue, Date.now(), opts)
+        now = Date.now()
+        var job = Scheduler.nextRunnable(root.queue, now, opts)
         while (job) {
-          root.dispatch(job, Scheduler.markRunning(root.queue, job, Date.now()))
-          job = Scheduler.nextRunnable(root.queue, Date.now(), opts)
+          root.dispatch(job, Scheduler.markRunning(root.queue, job, now))
+          now = Date.now()
+          job = Scheduler.nextRunnable(root.queue, now, opts)
         }
       } while (root.pumpAgain)
     } finally {
       root.pumping = false
     }
-    root.scheduleWake()
+    root.scheduleWake(now)
     root.bump()
   }
 
@@ -209,14 +223,25 @@ Item {
     root.pump()
   }
 
-  function scheduleWake() {
-    var at = Scheduler.wakeAt(root.queue, Date.now())
+  function scheduleWake(now) {
+    var at = Scheduler.wakeAt(root.queue, now)
     if (at <= 0) {
       waker.stop()
       return
     }
-    waker.interval = Math.max(50, at - Date.now())
+    waker.interval = Math.max(50, at - now)
     waker.restart()
+  }
+
+  // A hold that moved, or that no longer applies, changes when its jobs
+  // are due.
+  onHoldUntilChanged: {
+    root.queue.holdUntil = root.holdUntil
+    Qt.callLater(root.pump)
+  }
+  onSettlingChanged: {
+    root.queue.settling = root.settling
+    Qt.callLater(root.pump)
   }
 
   onPausedChanged: {
@@ -226,9 +251,9 @@ Item {
                                       attempts: dropped[i].attempts })
     }
     root.bump()
-    if (!root.paused) {
-      Qt.callLater(root.pump)
-    }
+    // Either way something may now run: reads once the window is back, and
+    // a held write once it is away (scheduler.js, holdUntil).
+    Qt.callLater(root.pump)
   }
 
   // Fires when the park (or a transient job's backoff) is over. `cooldownUntil`

@@ -12,6 +12,7 @@ App.Workspace {
   readonly property string pluginId: manifest ? manifest.id : "io.github.andreivinca.note-note"
 
   supportsOverlay: true
+  version: manifest ? manifest.version : ""
   contentHost: windows.contentHost
   onDismissRequested: {
     if (shell && typeof shell.hide === "function") {
