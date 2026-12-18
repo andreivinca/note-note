@@ -53,4 +53,11 @@ Item {
     Design.Style.source = Shell.Style
     Design.Colors.source = Shell.Color
   }
+
+  // The platform singleton outlives the shell that owns this backend.
+  Component.onDestruction: {
+    if (Platform.backend === backend) {
+      Platform.backend = null
+    }
+  }
 }

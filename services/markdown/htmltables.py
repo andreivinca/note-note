@@ -1,7 +1,7 @@
 """Rich tables and styled lists stored as semantic HTML inside Markdown.
 
-Pipe tables cannot hold lists or another table. Only those richer tables use this
-representation; ordinary tables and lists retain their Markdown syntax.
+Pipe tables cannot hold multiple paragraphs, lists or another table. Only those
+richer tables use this representation. Ordinary tables keep their Markdown syntax.
 HTML is parsed into the same AST as Markdown, never passed through to the editor.
 """
 import html
@@ -25,8 +25,39 @@ def rows(node):
 
 
 def structured(node):
-    """Pipe cells cannot represent lists or inner tables."""
-    return any(child.tag in {"table", "ul", "ol"} or structured(child) for child in node.children)
+    """A pipe cell holds one line, possibly wrapped in a single paragraph."""
+    for row in rows(node):
+        for cell in row.children:
+            if cell.tag not in {"td", "th"}:
+                continue
+            content = [part for part in cell.children if part.tag != "br"
+                       and (part.tag is not None or (part.text or "").strip())]
+            blocks = [part for part in content if part.tag in BLOCK_TAGS]
+            if blocks and (len(content) > 1 or blocks[0].tag != "p"):
+                return True
+            if _has_line_break(cell):
+                return True
+    return False
+
+
+def _has_line_break(node):
+    """Only breaks between runs of content belong to the cell's text."""
+    def leaves(part):
+        if not part.children:
+            yield part
+        for child in part.children:
+            yield from leaves(child)
+
+    content = False
+    after_break = False
+    for leaf in leaves(node):
+        if leaf.tag == "br":
+            after_break = content
+        elif leaf.tag in {"img", "audio", "object"} or (leaf.text or "").strip():
+            if after_break:
+                return True
+            content = True
+    return False
 
 
 def parse_table(source):

@@ -54,6 +54,7 @@ Item {
   // a stand-in a test hands in.
   property url inspectorUrl: Platform.textInspectorUrl
   property bool canImages: false
+  property bool fixedTableStructure: false
   // The note's own directory, for notes that name their images by a relative
   // path (the local provider's `.assets/`): the document resolves the links
   // against it, and the converter measures the files through it. Set by the
@@ -1131,7 +1132,7 @@ Item {
   }
 
   function changeTable(operation, index, count) {
-    if (!editing.writable || !editing.supports("table") || !nativeBlocks.item) {
+    if (root.fixedTableStructure || !editing.writable || !editing.supports("table") || !nativeBlocks.item) {
       return false
     }
     var position = nativeBlocks.item.editTable(area.cursorPosition, operation, index, count)
@@ -1505,13 +1506,11 @@ Item {
   // A snippet lands after the caret's block — or on the caret's own line
   // when that line is an empty paragraph: an empty line is the author
   // pointing at the spot. (Never inside a fence, where an empty line is
-  // code.) When nothing follows, a blank landing paragraph goes in behind
-  // the snippet and its filler is removed before the caret takes it.
-  // A trailing rule or table would otherwise leave no place for the caret.
-  // escapeForward does the same for a note loaded with a trailing block.
-  function insertSnippet(md, insideCell) {
+  // code.) A table ends with Qt's own empty paragraph. Other snippets
+  // need an explicit paragraph when nothing follows them.
+  function insertSnippet(md, isTable) {
     root.updateInTable()
-    if (insideCell && root.inTable) {
+    if (isTable && root.inTable) {
       var context = root.editContext()
       var position = area.cursorPosition
       root.markdown.toHtml(md, function(html, ok) {
@@ -1535,6 +1534,10 @@ Item {
       var atEnd = rest.join("").trim() === ""
       var head = onEmpty ? lines.slice(0, i).concat(md.split("\n"))
                          : lines.slice(0, at + 1).concat([""], md.split("\n"))
+      if (atEnd && isTable) {
+        replaceDoc(head.join("\n"), -1)
+        return
+      }
       if (atEnd) {
         replaceDoc(head.concat(["", Dialect.BLANK_PARAGRAPH]).join("\n"), -1,
                    function() { finishLanding(area.length - 1) })
@@ -1651,6 +1654,9 @@ Item {
   // a new row, caret in its first cell. That empty line is the one block
   // bounded by a paragraph separator and the table's end character.
   function tableReturn() {
+    if (root.fixedTableStructure) {
+      return false
+    }
     if (nativeBlocks.item) {
       var target = nativeBlocks.item.appendTableRow(area.cursorPosition)
       if (target < 0) {

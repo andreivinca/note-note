@@ -158,6 +158,16 @@ class MergeTests(unittest.TestCase):
         remote = note(base["body"].replace("[ ] **Apples**", "[x] **Apples**"))
         self.assertEqual(merge_note(base, local, remote)["note"], note(base["body"].replace("[ ]", "[x]")))
 
+    def test_filling_an_omitted_empty_task_adds_the_entry(self):
+        base = note("first\n- [ ]\nlast")
+        filled = note("edited\n- [ ] New task\nlast")
+        omitted = note("first\nlast")
+        for ours, theirs in ((filled, omitted), (omitted, filled)):
+            self.assertEqual(merge_note(base, ours, theirs)["note"], filled)
+        for replacement in ("- [x]", "- [x] New task", "paragraph", "- [ ]  "):
+            changed = note("first\n" + replacement + "\nlast")
+            self.assertIsNone(merge_note(base, changed, omitted)["note"])
+
     def test_checking_and_deleting_the_same_item_still_conflict(self):
         base = note("- [ ] Apples\n- [ ] Bread\n")
         local = note("- [x] Apples\n- [ ] Bread\n")

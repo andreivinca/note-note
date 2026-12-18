@@ -475,11 +475,13 @@ class Content(unittest.TestCase):
     def test_table_map_counts_all_exported_cell_paragraphs(self):
         html = ("<p>Before</p><table><tr><td><p>a</p><p>more</p></td><td><p>b</p></td></tr>"
                 "<tr><td><p>1</p><p></p><p>extra</p></td><td><p>2</p></td></tr></table><p>After</p>")
+        expected = ("Before\n\n<table><tr><td><p>a</p><p>more</p></td><td><p>b</p></td></tr>"
+                    "<tr><td><p>1</p><p>\u00a0</p><p>extra</p></td><td><p>2</p></td></tr></table>\n\nAfter\n")
         self.assertEqual(convert(html), {
-            "markdown": "Before\n\n| a more | b |\n|---|---|\n| 1 extra | 2 |\n\nAfter\n",
-            "note": "Before\n\n| a more | b |\n|---|---|\n| 1 extra | 2 |\n\nAfter\n",
-            "blocks": [0, -1, 1, -1, 4, -1, 8], "count": 9,
-            "kinds": ["text", "separator", "table", "table", "table", "separator", "text"]})
+            "markdown": expected, "note": expected,
+            "blocks": [0, -1, 1, -1, 8], "count": 9,
+            "kinds": ["text", "separator", "html", "separator", "text"]})
+        self.assertEqual(to_markdown(to_html(expected)), expected)
 
     def test_the_shipped_answer_carries_the_note_as_saved(self):
         # The editor saves the converter's `note`, so the trailing blank lines

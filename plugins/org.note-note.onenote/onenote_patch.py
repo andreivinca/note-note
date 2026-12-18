@@ -16,7 +16,7 @@ import re
 
 from notemerge import AmbiguousAlignment, align, text_key
 from notemerge.alignment import Span
-from onenote_md import Converter, Node, TreeBuilder
+from onenote_md import Converter, Node, TreeBuilder, cell_blocks
 import htmltables
 
 REPLACEABLE = {"p", "li", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "table", "img", "object"}
@@ -55,6 +55,7 @@ class Plan:
     simulated: str
     blank_lines: tuple
     native: str | None     # the page the native writer makes before any of the commands
+    rebuilt_tables: tuple = ()  # a write dropping descendant IDs requires confirmation
 
 
 def parse(source):
@@ -85,6 +86,11 @@ def serialize(node, keep_ids=False):
         return content
     attrs = "".join(' %s="%s"' % (key, html.escape(value or "", quote=True))
                     for key, value in node.attrs.items() if keep_ids or key != "id")
+    if node.tag == "table" and not keep_ids and "border" not in node.attrs:
+        # Graph exports CSS but only reads the HTML border attribute.
+        border = re.search(r"(?:^|;)\s*border\s*:\s*(\d+)px\b", node.attrs.get("style", ""), re.I)
+        if border and int(border[1]):
+            attrs += ' border="%s"' % border[1]
     if node.tag in TreeBuilder.VOID:
         return "<%s%s/>" % (node.tag, attrs)
     return "<%s%s>%s</%s>" % (node.tag, attrs, content, node.tag)
@@ -239,6 +245,76 @@ def target(node):
     raise UnsupportedEdit("OneNote supplied no editable target for this %s element" % (node.tag or "text"))
 
 
+def table_cells(old, new):
+    """Corresponding cells of one table, excluding inner tables."""
+    old_rows, new_rows = list(htmltables.rows(old)), list(htmltables.rows(new))
+    if len(old_rows) != len(new_rows):
+        raise UnsupportedEdit("OneNote cannot change this table's rows without rebuilding it")
+    for row, other in zip(old_rows, new_rows):
+        cells = [part for part in children(row) if part.tag in {"td", "th"}]
+        others = [part for part in children(other) if part.tag in {"td", "th"}]
+        if len(cells) != len(others):
+            raise UnsupportedEdit("OneNote cannot change this table's columns without rebuilding it")
+        yield from zip(cells, others)
+
+
+def table_shapes(root):
+    """Row lengths and nesting before conversion pads short Markdown rows."""
+    shapes = []
+    for table in outside_tables(root):
+        if table.tag == "table":
+            shapes.append([[table_shapes(cell) for cell in row.children if cell.tag in {"td", "th"}]
+                           for row in htmltables.rows(table)])
+    return shapes
+
+
+def needs_table_target(cell):
+    content = document_elements(cell)
+    return not content or any(part.tag != "br" and not target_identifier(part) for part in content)
+
+
+def changes_cell_gap(cell, other):
+    """Only an edit to a bare break needs to replace its containing table.
+
+    An unchanged gap between paragraphs stays in place. Removing it using
+    the page's native outline writer would require separate revision access.
+    """
+    before = document_elements(cell)
+    if not any(part.tag == "br" for part in before):
+        return False
+    after = children(other)
+    for span in spans(before, after):
+        if span.kind == "equal":
+            continue
+        old = before[span.before_start:span.before_end]
+        new = after[span.after_start:span.after_end]
+        for index, part in enumerate(old):
+            if part.tag == "br" and (index >= len(new) or new[index].tag != "br"):
+                return True
+    return False
+
+
+def keep_cell_format(old, new):
+    """Keep OneNote's font, size and spacing for an unambiguous text edit.
+
+    Only one run can receive the replacement. Compare the result through
+    the converter so an actual formatting change always wins.
+    """
+    before = [part for part in walk(old) if part.tag is None and part.text.strip()]
+    after = [part for part in walk(new) if part.tag is None and part.text.strip()]
+    if len(before) != 1 or len(after) != 1 or before[0].text == after[0].text:
+        return new
+    if any(part.tag in MEDIA | LISTS for part in walk(old)):
+        return new
+    updated = copy.deepcopy(old)
+    run = next(part for part in walk(updated) if part.tag is None and part.text.strip())
+    run.text = after[0].text
+    if old.tag == "p":
+        return updated if text(updated) == text(new) else new
+    converter = content_converter()
+    return updated if converter.rich_cell(updated) == converter.rich_cell(new) else new
+
+
 def replacement(old, new):
     if identity(old) != identity(new):
         return new
@@ -269,6 +345,7 @@ class _Planner:
         self.tree = tree
         self.insertions = []
         self.replacements = []
+        self.rebuilt_tables = []
         self.retained = {}
         self.blank_runs = {}
         self.removed = set()
@@ -469,6 +546,8 @@ class _Planner:
         # independently editable paragraphs/lists/images must keep their IDs.
         if any(child.tag in REPLACEABLE - {"object"} for child in list(walk(old))[1:]):
             raise UnsupportedEdit("this restructure would replace nested elements; edit it in OneNote")
+        if old.tag == new.tag == "p" and self.parents[id(old)].tag in {"td", "th"}:
+            new = keep_cell_format(old, new)
         self.replacements.append({"target": target(old), "action": "replace",
                                   "content": serialize(replacement(old, new))})
 
@@ -490,68 +569,109 @@ class _Planner:
                       [child for child in new.children if child.tag in LISTS], old)
 
     def table(self, old, new):
-        # Graph cannot replace rows or cells. A cell's existing paragraph can
-        # be edited without destroying the identities of the other cells.
-        old_rows = list(htmltables.rows(old))
-        new_rows = list(htmltables.rows(new))
-        if len(old_rows) != len(new_rows):
-            raise UnsupportedEdit("OneNote cannot change this table's rows without rebuilding it")
-        if not any(child.tag in REPLACEABLE for child in list(walk(old))[1:]):
-            self.inline_table(old, new_rows)
+        # Graph cannot target rows or cells. Determine the smallest writable
+        # element before emitting commands, so a table and its descendants
+        # never appear as overlapping targets.
+        pairs = list(table_cells(old, new))
+        converter = content_converter()
+        edits = {cell: other for cell, other in pairs if converter.rich_cell(cell) != converter.rich_cell(other)}
+        if any(needs_table_target(cell) or changes_cell_gap(cell, other) for cell, other in edits.items()):
+            self.replace_table(old, new)
             return
         self.retain(old, subtree=False)
-        converter = content_converter()
-        for old_row, new_row in zip(old_rows, new_rows):
-            old_cells = [node for node in children(old_row) if node.tag in {"td", "th"}]
-            new_cells = [node for node in children(new_row) if node.tag in {"td", "th"}]
-            if len(old_cells) != len(new_cells):
-                raise UnsupportedEdit("OneNote cannot change this table's columns without rebuilding it")
-            self.retain(old_row, subtree=False)
-            for old_cell, new_cell in zip(old_cells, new_cells):
-                desired = converter.rich_cell(new_cell)
-                if converter.rich_cell(old_cell) == desired:
-                    self.retain(old_cell)
-                    continue
-                content = children(old_cell)
-                if not content or any(node.tag not in REPLACEABLE for node in content):
-                    raise UnsupportedEdit("this table cell has no editable paragraph; edit it in OneNote")
-                self.retain(old_cell, subtree=False)
-                updated = children(new_cell)
-                if not desired:
-                    # An empty cell means its previous blocks were deleted.
-                    # The renderer's blank paragraph is only a placeholder.
-                    updated = []
-                elif not any(node.tag in REPLACEABLE for node in updated):
-                    paragraph = Node("p")
-                    paragraph.children = new_cell.children
-                    updated = [paragraph]
-                self.sequence(content, updated, old_cell)
+        for row in htmltables.rows(old):
+            self.retain(row, subtree=False)
+        for cell, other in pairs:
+            if cell in edits:
+                self.edit_cell(cell, other)
+            else:
+                self.retain(cell)
 
-    def inline_table(self, old, new_rows):
-        """A table containing only inline content is itself the editable unit.
+    def edit_cell(self, old, new):
+        # Boundary breaks are absent in the editor. Leave them in OneNote
+        # and target only the blocks between them.
+        self.retain(old, subtree=False)
+        updated = children(new)
+        if not content_converter().rich_cell(new):
+            updated = []
+        elif not any(node.tag in REPLACEABLE for node in updated):
+            paragraph = Node("p")
+            paragraph.children = new.children
+            updated = [paragraph]
+        self.sequence(document_elements(old), updated, old)
 
-        Legacy templates have spans and bare breaks directly inside cells.
-        Graph cannot target those cells. Replace this table only when it has
-        no nested paragraphs, lists, tables or images whose identities would
-        be lost, copying the original layout and every unchanged cell.
+    def edit_mixed_cell(self, cell, other):
+        """A bare label and a nested table may share a cell. In the copy,
+        pair their blocks as the reader showed them. Keep addressable
+        subtrees intact and plan their own edits against their original IDs.
         """
+        grouped = Node(cell.tag)
+        grouped.children = list(cell_blocks(cell))
+        before = document_elements(grouped)
+        after = children(other)
+        if len(before) != len(after):
+            raise UnsupportedEdit("this edit changes the structure of a cell containing bare text and blocks")
+        for index, (original, desired) in enumerate(zip(before, after)):
+            if target_identifier(original):
+                self.update(original, desired)
+                after[index] = original
+            elif original.tag == desired.tag == "p":
+                after[index] = original if unchanged(original, desired) else keep_cell_format(original, desired)
+            elif original.tag != "br":
+                raise UnsupportedEdit("this cell has a nested block without a usable target")
+        start = grouped.children.index(before[0])
+        grouped.children[start:start + len(before)] = after
+        cell.children = grouped.children
+
+    def replace_table(self, old, new):
+        """Edit a copy of the smallest table owning an untargetable cell.
+
+        A mixed table has other targets whose IDs Graph will regenerate.
+        Flag it for explicit approval. Even inside that copy, apply ordinary
+        edits to the addressed blocks, preserving the rest of the source.
+        """
+        identifier = target(old)
+        mixed = any(part is not old and part.tag in REPLACEABLE for part in walk(old))
+        if mixed:
+            for table in (old, new):
+                if any(part.tag in {"img", "object", "audio"} or
+                       part.attrs.get("colspan", "1") != "1" or part.attrs.get("rowspan", "1") != "1"
+                       for part in walk(table)):
+                    raise UnsupportedEdit("this table contains attachments or merged cells that cannot be rebuilt safely")
+            self.rebuilt_tables.append(identifier)
+
         updated = copy.deepcopy(old)
+        local = _Planner(updated)
         converter = content_converter()
-        for old_row, new_row in zip(htmltables.rows(updated), new_rows):
-            old_cells = [node for node in children(old_row) if node.tag in {"td", "th"}]
-            new_cells = [node for node in children(new_row) if node.tag in {"td", "th"}]
-            if len(old_cells) != len(new_cells):
-                raise UnsupportedEdit("OneNote cannot change this table's columns without rebuilding it")
-            for old_cell, new_cell in zip(old_cells, new_cells):
-                if converter.rich_cell(old_cell) == converter.rich_cell(new_cell):
-                    continue
-                content = copy.deepcopy(new_cell.children)
-                if not any(child.tag in REPLACEABLE for child in content):
+        for cell, other in table_cells(updated, new):
+            desired = converter.rich_cell(other)
+            if converter.rich_cell(cell) == desired:
+                continue
+            if not needs_table_target(cell):
+                local.edit_cell(cell, other)
+                continue
+            if any(target_identifier(part) for part in walk(cell)):
+                local.edit_mixed_cell(cell, other)
+                continue
+            cell.children = keep_cell_format(cell, other).children
+            blocks = children(cell)
+            if mixed:
+                # Create a paragraph for the next edit, including after clearing.
+                if not any(block.tag in REPLACEABLE for block in blocks):
                     paragraph = Node("p")
-                    paragraph.children = content
-                    content = [paragraph]
-                old_cell.children = content
-        self.replacements.append({"target": target(old), "action": "replace", "content": serialize(updated)})
+                    paragraph.children = cell.children or [Node("br")]
+                    cell.children = [paragraph]
+            elif len(blocks) == 1 and blocks[0].tag == "p" and not blocks[0].attrs.get("data-tag"):
+                # The nested renderer wraps a single word in a paragraph.
+                # Keep an inline table inline so its neighbours stay editable.
+                inline = Node(cell.tag)
+                inline.children = blocks[0].children
+                if converter.rich_cell(inline) == desired:
+                    cell.children = inline.children
+
+        if local.insertions or local.replacements or local.blank_runs:
+            updated = parse(local.finish().simulated)
+        self.replacements.append({"target": identifier, "action": "replace", "content": serialize(updated)})
 
     def finish(self):
         # Blank lines are removed first. Insertions then use original
@@ -571,7 +691,8 @@ class _Planner:
         # Whether the native writer goes first depends on the edit itself, so
         # it reads the insertions as planned, not as Graph is sent them.
         planned = tuple(self.insertions + self.replacements)
-        return Plan(commands, serialize(simulated, keep_ids=True), blank_lines, self.native(planned, blank_lines))
+        return Plan(commands, serialize(simulated, keep_ids=True), blank_lines, self.native(planned, blank_lines),
+                    tuple(self.rebuilt_tables))
 
     def native(self, commands, blank_lines):
         """The page OneNote's native writer must make first, or None.

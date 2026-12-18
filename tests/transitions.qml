@@ -701,15 +701,36 @@ ShellRoot {
     save.callback({})
     check("resolved save releases the draft", !mergeSession.dirty && mergeSession.writable && !document.conflictReview)
 
+    document.body = "table edit"
+    mergeSession.onEdited()
+    mergeSession.flushSave()
+    document.conversions.shift()("table edit", true)
+    var pending = { error: "Confirm this save", confirmation: { token: "table version", action: "Replace" } }
+    provider.saves.shift().callback(pending)
+    check("a requested confirmation blocks editing and autosave",
+          !mergeSession.writable && mergeSession.dirty && !!mergeSession.saveConfirmation)
+    mergeSession.flushSave()
+    mergeSession.answerSaveConfirmation(false)
+    check("cancel keeps an editable draft without a write",
+          mergeSession.dirty && mergeSession.writable && !document.conversions.length && !provider.saves.length)
+    mergeSession.flushSave()
+    document.conversions.shift()("table edit", true)
+    provider.saves.shift().callback(pending)
+    mergeSession.answerSaveConfirmation(true)
+    document.conversions.shift()("table edit", true)
+    save = provider.saves.shift()
+    check("only the confirmed save carries the provider token", save.options.confirmation === "table version")
+    save.callback({})
+
     document.body = "older edit"
     mergeSession.onEdited()
     mergeSession.flushSave()
     document.conversions.shift()("older edit", true)
     document.body = "newer edit"
     mergeSession.onEdited()
-    provider.saves.shift().callback({ error: "conflict", conflict: conflictPane.conflict })
+    provider.saves.shift().callback({ error: "conflict", conflict: conflictPane.conflict, confirmation: pending.confirmation })
     check("older conflict cannot decide text typed during a save", document.body === "newer edit" &&
-          !document.conflictReview && mergeSession.writable && mergeSession.dirty)
+          !document.conflictReview && !mergeSession.saveConfirmation && mergeSession.writable && mergeSession.dirty)
     mergeSession.flushSave()
     document.conversions.shift()("newer edit", true)
     provider.saves.shift().callback({})

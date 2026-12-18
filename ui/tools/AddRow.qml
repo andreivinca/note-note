@@ -7,7 +7,7 @@ Tool {
   label: "Add a row below"
   icon: "󰓳"
   capability: "table"
-  available: editor.inTable
+  available: editor.canResizeTable
 
   function execute() {
     var cell = editor.tableContext()

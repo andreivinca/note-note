@@ -158,6 +158,9 @@ CASES = {
     "code after quote": "> quoted\n\n```\nx = 1\n```\n",
     "table": "| a | b |\n|---|---|\n| 1 | 2 |\n",
     "table with empty cells": "| a |  |\n|---|---|\n|  | 2 |\n",
+    "cell paragraphs, blank line and hard break": (
+        "<table><tr><td><p>one</p><p>\u00a0</p><p>two</p></td>"
+        "<td><p>left<br />right</p></td></tr></table>\n"),
     "table with bullet list": (
         "<table><tr><td><ul><li><strong>One</strong></li><li>Two</li></ul><p>After</p></td>"
         "<td><p>Neighbour</p></td></tr></table>\n"),
@@ -603,7 +606,7 @@ QT_DOCUMENTS = [
     ("pasted code block", "<p>before</p><pre>def f():\n    return 1\n\nprint(f())</pre><p>after</p>",
      "before\n\n```\ndef f():\n    return 1\n\nprint(f())\n```\n\nafter\n"),
     ("pasted code in a cell", "<p>x</p><table><tr><td><pre>a\n  b</pre></td><td>y</td></tr></table>",
-     "x\n\n| `a` `  b` | y |\n|---|---|\n"),
+     "x\n\n<table><tr><td><pre><code>a&#10;  b</code></pre></td><td><p>y</p></td></tr></table>\n"),
     ("pasted element ids", '<h2 id="intro">Intro</h2><p id="p1">para <span id="s1">span</span></p>',
      "## Intro\n\npara span\n"),
     ("a break inside a heading",

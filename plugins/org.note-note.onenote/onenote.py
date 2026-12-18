@@ -1519,6 +1519,10 @@ def kept_page(page_id):
         return None
     if not all(os.path.isfile(path) for path in shown_files(entry["body"])):
         return None
+    # Older conversions folded multiple cell paragraphs into one line.
+    # Fetch those tables again before making one an editing baseline.
+    if not entry.get("cellBlocks") and ("|---" in entry["body"] or "<table>" in entry["body"]):
+        return None
     return entry
 
 
@@ -1528,7 +1532,7 @@ def keep_page(page_id, note, read_at):
     the read or the save it follows: a page that could not be kept takes the
     one kept before with it, which is no longer the page."""
     entry = {"page": page_id, "title": note["title"], "body": note["body"], "editable": note["editable"],
-             "reason": note.get("reason") or "", "readAt": read_at,
+             "reason": note.get("reason") or "", "readAt": read_at, "cellBlocks": True,
              "modified": cached_resource("pages", page_id).get("modified", "")}
     path = kept_page_path(page_id)
     try:
@@ -1874,7 +1878,8 @@ def patch_page(url, commands, parts):
         content_type, body = multipart(commands, parts)
     else:
         content_type, body = "application/json", json.dumps(commands).encode()
-    repeatable = not parts and all(command["action"] == "replace" for command in commands)
+    repeatable = not parts and all(command["action"] == "replace" and not command["target"].startswith("table:")
+                                   for command in commands)
     policy = msgraph.RetryPolicy.RESTART if repeatable else msgraph.RetryPolicy.NEVER
     return graph_raw("PATCH", url, body, content_type, max_bytes=MAX_PAGE_HTML, retry_policy=policy)
 
@@ -1925,10 +1930,11 @@ def write_lists(page_id, current, desired, expected_revision=""):
         fail("Could not save the lists: %s — your draft was kept" % error)
 
 
-def write_body(page_id, note, remote, current, revision):
+def write_body(page_id, note, remote, current, revision, journal, confirmation):
     """Write the body of a merge planned against the exact HTML fetched by
     this save, whose list levels were read from the native `revision`.
-    Returning means OneNote has accepted it.
+    Returns a confirmation request before replacing a table with nested
+    targets, or None once OneNote has accepted the write.
 
     List structure Graph cannot move is written natively first (Plan.native);
     the rest is planned again against the page that leaves.
@@ -1967,7 +1973,30 @@ def write_body(page_id, note, remote, current, revision):
             fail("the proposed update could not preserve this page's content — your draft was kept")
         return planned
 
+    def confirm_tables(plan, source):
+        if not plan.rebuilt_tables:
+            return None
+        # A confirmation is good only for this exact source and requested
+        # result. Another client's edit or another keystroke invalidates it.
+        token = fingerprint([page_id, source, note, plan.rebuilt_tables])
+        if confirmation != token:
+            count = len(plan.rebuilt_tables)
+            action = "Replace table" if count == 1 else "Replace %d tables" % count
+            message = ("Saving this edit replaces the whole table." if count == 1
+                       else "Saving this edit replaces %d whole tables." % count)
+            message += (" OneNote may assign new IDs and duplicate edits from other devices. "
+                        "Sync them first. Cancel keeps your draft.")
+            return {"error": "Confirm the table update to save this draft.",
+                    "confirmation": {"token": token, "action": action, "message": message}}
+        # Keep the latest pre-replacement HTML, including formatting absent
+        # from the Markdown snapshots in the merge journal.
+        save_private(journal.directory / "before-table.json", {"html": source, "note": note})
+        return None
+
     planned = plan_against(current)
+    pending = confirm_tables(planned, current)
+    if pending:
+        return pending
     if planned.native is not None:
         expected = normalize_note(as_note(planned.native))["body"]
         current = write_lists(page_id, current, planned.native, revision)
@@ -1977,6 +2006,9 @@ def write_body(page_id, note, remote, current, revision):
         planned = plan_against(current)
         if planned.native is not None:
             fail("OneNote did not return the requested list layout — your draft was kept")
+        pending = confirm_tables(planned, current)
+        if pending:
+            return pending
     commands = uploads.materialize(planned.commands)
     if uploads.error:
         fail(uploads.error)
@@ -1993,7 +2025,20 @@ def write_body(page_id, note, remote, current, revision):
                 fail(graph_err(json.loads(res), status))
             except ValueError:
                 fail("Graph error %s" % status)
-    remember_search(page_id, planned.simulated, saved=True)
+    if planned.rebuilt_tables:
+        # A Graph read can still serve the previous revision. The journal
+        # blocks replay of this replacement while the new revision arrives.
+        journal.awaiting_verification(dict(note, title=remote["title"]))
+        returned, source, _ = read_page(page_id)
+        journal.check_remote(returned)
+        expected_tables = onenote_patch.table_shapes(onenote_patch.parse(planned.simulated))
+        actual_tables = onenote_patch.table_shapes(onenote_patch.parse(source))
+        if (not returned["editable"] or actual_tables != expected_tables
+                or normalize_note(returned)["body"] != note["body"]):
+            fail("OneNote did not return the requested table contents — your draft and the original page were kept")
+        remember_search(page_id, source, saved=True)
+    else:
+        remember_search(page_id, planned.simulated, saved=True)
 
 
 def write_title(page_id, title):
@@ -2014,7 +2059,7 @@ def refuse_unkept_formatting(payload):
     """A save that OneNote would flatten is refused before it is staged: the
     merge store normalises a staged draft, so a check after staging could
     never see the loss. The draft stays with the editor, unsaved."""
-    lost = onenote_md.unkept_formatting(payload.get("body", ""))
+    lost = onenote_md.unkept_formatting(payload["body"])
     if lost:
         fail("this page cannot keep %s; take it out to save — your draft was kept"
              % " or ".join(lost))
@@ -2031,6 +2076,9 @@ def cmd_onenote_stage(page_id, path):
     payload = read_payload(path)
     if not isinstance(payload, dict):
         fail("cannot read payload")
+    # An empty string clears the field. An omitted field is never an edit.
+    if not isinstance(payload.get("title"), str) or not isinstance(payload.get("body"), str):
+        fail("the draft must include both title and body")
     refuse_unkept_formatting(payload)
     with merge_store(page_id) as journal:
         journal.stage(payload.get("view", ""), payload)
@@ -2082,7 +2130,10 @@ def cmd_onenote_update(page_id, path):
         # first write, and the saved note is kept once the save is whole.
         forget_kept_page(page_id)
         with writing(cached_resource("pages", page_id).get("sectionId", "")):
-            write_body(page_id, note, remote, current, revision)
+            pending = write_body(page_id, note, remote, current, revision, journal, payload.get("confirmation"))
+            if pending:
+                out(pending)
+                return
             if retitled:
                 # The body is on the page. Record that before the title
                 # request, which can fail or be throttled into a rerun of

@@ -14,6 +14,7 @@ QtObject {
   readonly property var enabledTools: host.enabledTools
   readonly property int noteToken: host.noteToken
   readonly property bool inTable: host.inTable
+  readonly property bool canResizeTable: inTable && !host.fixedTableStructure
   readonly property bool inList: host.inList
   readonly property bool inCode: host.inCode
   readonly property bool bold: pending && pending.bold !== undefined ? pending.bold : textArea.cursorSelection.font.bold
@@ -478,6 +479,9 @@ QtObject {
   }
 
   function transformTable(transform) {
+    if (!writable || host.fixedTableStructure || !supports("table")) {
+      return
+    }
     if (!inTable) {
       report("Put the cursor in a table cell first")
       return

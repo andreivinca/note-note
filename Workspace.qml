@@ -2150,6 +2150,9 @@ Item {
 
   // ── keys ────────────────────────────────────────────────────────────
   function handleShortcut(event) {
+    if (session.saveConfirmation) {
+      return saveConfirm.handleKey(event)
+    }
     if (root.deleteConfirmOpen) {
       return deleteConfirm.handleKey(event)
     }
@@ -2582,7 +2585,7 @@ Item {
   Commands.WorkspaceActions {
     id: workspaceActions
     host: root
-    blocked: session.locked || lifecycle.busy || root.deleteConfirmOpen || root.rowActionPending !== null
+    blocked: session.locked || lifecycle.busy || !!session.saveConfirmation || root.deleteConfirmOpen || root.rowActionPending !== null
       || root.promptPending !== null || root.aboutOpen || editor.tools.panelOpen
   }
 
@@ -2879,6 +2882,10 @@ Item {
               var p = root.providerOf(root.currentPath)
               return p ? p.canImages === true : false
             }
+            fixedTableStructure: {
+              var p = root.providerOf(root.currentPath)
+              return p ? p.fixedTableStructure === true : false
+            }
             hasNote: root.currentPath !== ""
             readOnly: !session.writable
             loading: root.loadingNote && root.loadingPath === root.currentPath
@@ -3044,6 +3051,20 @@ Item {
         fontFamily: root.interfaceFont
         onCloseRequested: root.closePage()
       }
+    }
+
+    ConfirmDialog {
+      id: saveConfirm
+      anchors.fill: parent
+      opened: session.saveConfirmation !== null
+      z: 11
+      message: session.saveConfirmation ? session.saveConfirmation.message : ""
+      confirmText: session.saveConfirmation ? session.saveConfirmation.action : ""
+      accent: root.accent
+      scrim: root.scrim
+      fontFamily: root.interfaceFont
+      onCanceled: session.answerSaveConfirmation(false)
+      onConfirmed: session.answerSaveConfirmation(true)
     }
 
     ConfirmDialog {

@@ -7,7 +7,7 @@ Tool {
   label: "Delete this column"
   icon: "󰓮"
   capability: "table"
-  available: editor.inTable
+  available: editor.canResizeTable
 
   function execute() {
     var cell = editor.tableContext()

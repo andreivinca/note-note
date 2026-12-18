@@ -55,7 +55,6 @@ EMPTY_LINE = "\\"
 BREAK = "  "
 
 NO_BLOCK = -1
-CELL_BLOCK_TAGS = frozenset({"p", "pre", "div", "h1", "h2", "h3", "h4", "h5", "h6"})
 LIST_BLOCK_TAGS = frozenset({"p", "div", "h1", "h2", "h3", "h4", "h5", "h6",
                              "ul", "ol", "blockquote", "table", "hr"})
 
@@ -420,11 +419,7 @@ class _Reader:
             if not cells:
                 continue
             starts.append(self.next_block)
-            for cell in cells:
-                # Enter adds paragraphs inside a cell, and a paste may bring
-                # code lines or a heading. They fold into one Markdown cell,
-                # but still count toward later caret positions.
-                self.take(max(1, len(_cell_blocks(cell))))
+            self.take(len(cells))
             rows.append([self.cell(cell) for cell in cells])
         if not rows:
             return [], [], "table"
@@ -438,7 +433,7 @@ class _Reader:
         return lines, blocks, "table"
 
     def rich_table(self, node):
-        """Tables with lists or nested tables keep their blocks in semantic HTML."""
+        """Keep paragraphs, lists and nested tables in semantic HTML."""
         start = self.next_block
         rows = []
         for row in _rows(node):
@@ -461,9 +456,8 @@ class _Reader:
         return [htmltables.table_markup(rows)], [start]
 
     def cell(self, node):
-        paragraphs = [self.inline(block.children).strip() for block in _cell_blocks(node)]
-        text = " ".join(p for p in paragraphs if p) or self.inline(node.children).strip()
-        return mdtext.escape_table_cell(text)
+        paragraph = next((child for child in node.children if child.tag == "p"), node)
+        return mdtext.escape_table_cell(self.inline(paragraph.children).strip())
 
     # ---- inline ---------------------------------------------------------
     #
@@ -631,11 +625,6 @@ class _Reader:
 
     def text_line(self, text):
         return mdtext.escape_line_start(mdtext.escape_inline(text, self.strict))
-
-
-def _cell_blocks(cell):
-    """The blocks of a table cell Qt wrote: each a document block of its own."""
-    return [child for child in cell.children if child.tag in CELL_BLOCK_TAGS]
 
 
 def _break_lines(body):

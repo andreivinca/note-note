@@ -26,6 +26,8 @@ LaneProvider {
   // Pages carry their images through an edit, and a pasted one is uploaded
   // with the save (onenote.py).
   readonly property bool canImages: true
+  // Graph can insert a table, but cannot address its rows or columns.
+  readonly property bool fixedTableStructure: true
   // Files.ReadWrite reads the notebooks' section order and writes page
   // order and blank-line removals into their section files.
   readonly property var microsoftScopes: ["Notes.ReadWrite", "Files.ReadWrite"]
@@ -1725,7 +1727,7 @@ LaneProvider {
     // cache changes and discarded load callbacks cannot change a save's base.
     var view = options ? options.view : ""
     var draft = JSON.stringify({ title: title, body: body, view: view })
-    var resolution = options ? options.resolution : undefined
+    var update = JSON.stringify({ view: view, resolution: options?.resolution, confirmation: options?.confirmation })
     var version = (root.saveVersions[id] || 0) + 1
     root.saveVersions[id] = version
     root.bodies[id] = { title: title, body: body, editable: true }
@@ -1746,7 +1748,7 @@ LaneProvider {
         } else if (staged.error) {
           cb(staged)
         } else {
-          root.sendSave(path, version, view, resolution, cb)
+          root.sendSave(path, version, update, cb)
         }
       })
   }
@@ -1757,12 +1759,12 @@ LaneProvider {
   // (scheduler.js, held). A newer save replaces a held one, so a page
   // written steadily costs one save per wait, and the window going away
   // sends what is held. The budget is the account's, so the wait is too.
-  function sendSave(path, version, view, resolution, cb) {
+  function sendSave(path, version, update, cb) {
     var id = root.idOf(path)
     root.rq.enqueue({ key: "page:" + id, mode: "replace", priority: 0, owner: root, flush: true,
                       held: true, label: "save" },
       function(ctx) {
-        root.runScript(["update", id, "-"], JSON.stringify({ view: view, resolution: resolution }), ctx)
+        root.runScript(["update", id, "-"], update, ctx)
       },
       function(result, info) {
         if (!result) {

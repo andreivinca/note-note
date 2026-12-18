@@ -28,12 +28,15 @@ Item {
   // is the session's own: it stands in the editor until the user answers it
   // or the note goes, whatever notices come and go over it meanwhile.
   property var conflict: null
+  // A provider can require consent for a specific write. It belongs to
+  // the failed draft, so a late answer cannot authorize a different edit.
+  property var saveConfirmation: null
   // The editor may change the document: one is shown, loaded, the
   // provider's to write, held by no operation and under no review. The
   // editor's read-only flag is this, bound where the two are put together
   // (Workspace.qml): nothing pushes it, so no transition can leave it stale.
   readonly property bool writable: session.currentPath !== "" && !session.loadingNote && !session.loadFailed
-    && !session.locked && session.conflict === null && session.documentEditable
+    && !session.locked && session.conflict === null && !session.saveConfirmation && session.documentEditable
   property string loadingPath: ""
   property var loadHandle: null
   property string loadedVersion: ""
@@ -237,6 +240,7 @@ Item {
     var view = reload ? editor.viewState() : null
     editor.clearNotice()
     session.closeConflict()
+    session.saveConfirmation = null
     editor.documentBase = ""
     if (!reload) {
       editor.setNote("", "")
@@ -255,6 +259,8 @@ Item {
       session.dirty = !!draft.error
       if (draft.conflict) {
         session.showConflict(path, draft.conflict)
+      } else if (draft.confirmation) {
+        session.saveConfirmation = draft.confirmation
       }
       return
     }
@@ -378,7 +384,8 @@ Item {
       && known.document.body === document.body
   }
 
-  // `draft` is { document, view, error, conflict }; null drops it.
+  // A draft carries its document and view, plus any error and review.
+  // Passing null drops it.
   function setDraft(path, draft) {
     var drafts = Object.assign({}, session.drafts)
     if (draft) {
@@ -503,7 +510,22 @@ Item {
     session.pendingDeletions = deletions
   }
 
-  function flushSave(resolution) {
+  function answerSaveConfirmation(accepted) {
+    var pending = session.saveConfirmation
+    session.saveConfirmation = null
+    var draft = session.drafts[session.currentPath]
+    if (!pending || !draft || draft.confirmation !== pending) {
+      return
+    }
+    draft.confirmation = null
+    if (accepted) {
+      session.flushSave(draft.resolution, pending.token)
+    } else {
+      session.report(draft.error, "save")
+    }
+  }
+
+  function flushSave(resolution, confirmation) {
     var path = session.currentPath
     if (!session.dirty || !session.writable) {
       return
@@ -520,7 +542,7 @@ Item {
     session.stored = null
     var epoch = (session.saveEpoch[path] || 0) + 1
     session.saveEpoch[path] = epoch
-    var draft = { document: document, view: session.editingView, error: "" }
+    var draft = { document: document, view: session.editingView, error: "", resolution: resolution }
     session.setDraft(path, draft)
     session.dirty = false
     session.loadedVersion = ""
@@ -537,7 +559,7 @@ Item {
       }
       provider.save(path, draft.document.title, body, function(result) {
         session.finishSave(path, draft, result || {})
-      }, { view: draft.view, resolution: resolution })
+      }, { view: draft.view, resolution: resolution, confirmation: confirmation })
     })
   }
 
@@ -549,10 +571,14 @@ Item {
         // A conflict computed for an older edit cannot decide newer text.
         var newerEdits = path === session.currentPath && session.dirty
         draft.conflict = newerEdits ? null : result.conflict
+        draft.confirmation = newerEdits ? null : result.confirmation
         showConflict = !!draft.conflict && path === session.currentPath
         draft.error = result.error
         if (path === session.currentPath) {
           session.dirty = true
+          if (draft.confirmation) {
+            session.saveConfirmation = draft.confirmation
+          }
         }
       } else {
         session.setDraft(path, null)
@@ -566,7 +592,7 @@ Item {
         }
       }
     }
-    if (result.error || result.warning) {
+    if ((result.error || result.warning) && (!result.confirmation || session.saveConfirmation !== result.confirmation)) {
       session.report(result.error || result.warning, "save")
     }
     // Release last: observers checking whether retirement is safe see the

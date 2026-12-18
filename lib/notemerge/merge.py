@@ -77,6 +77,15 @@ def _line_edits(base, changed):
 
 
 def _merge_replacement(base, local, remote):
+    # OneNote can omit an empty task after accepting a save. Filling that
+    # placeholder adds an entry, even if the other copy dropped the blank.
+    # A checked, renamed or previously labelled task still needs review.
+    if len(base) == 1 and (not local or not remote):
+        marker = base[0].rstrip("\r\n")
+        filled = local or remote
+        if (marker == "- [ ]" and len(filled) == 1 and filled[0].startswith(marker + " ")
+                and filled[0][len(marker):].strip()):
+            return filled
     # Appending entries adds a terminator to the previous last line. Merge
     # that boundary separately even when the other side splits the line.
     # Strip only the final line's terminator so blank lines remain content.

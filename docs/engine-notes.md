@@ -372,6 +372,12 @@ Read the full plain text before counting separators up to the caret: a
 `getText(0, caret)` range touching a table can include cells past the caret.
 A table row's Markdown line maps to its first cell's block, and all exported
 paragraphs inside its cells count toward the following row's block number.
+Tables with several paragraphs, internal line breaks, lists or nested
+tables use one semantic HTML block. The Qt reader and the OneNote reader
+share this decision so a second paragraph survives a save and reload.
+At the end of a note, a newly inserted calendar uses the paragraph Qt
+already creates after the table. Adding a filler can create a second
+paragraph when the last day fills the last cell.
 Qt can omit an empty paragraph at the start of a cell from its HTML, though,
 so block counts cannot reliably locate a table after Enter. The second Enter
 finds the table by document order, appends after its final Markdown row
@@ -792,9 +798,19 @@ documentation disagrees with the service in three places.
 - **A table cell is not a target.** Appending to a `<td>` is refused (400,
   error 20138); replacing one answers 204 but removes the cell, leaving its
   row a column short (measured on 2026-11-26). A cell holding only a line
-  break or bare text, as OneNote clients leave some, therefore has nothing
-  Graph can write, and the planner refuses an edit to it rather than replace
-  the table.
+  break or bare text has no target of its own. Use a paragraph target
+  whenever possible, leaving adjacent breaks and nested tables in place.
+  A wholly inline table is its own smallest target. Keep its edited text
+  inline, including in a nested calendar. For the border, translate the
+  CSS width on read to Graph's HTML `border` attribute on write.
+- A mixed table can hold both bare cells and independently editable blocks.
+  A change to a bare cell or to a gap between paragraphs can require
+  replacing the containing table, which regenerates descendant IDs. The
+  planner flags this before the write. The user must confirm the specific
+  source and merged draft. Save the original HTML privately beside the
+  journal before writing. Copy the original table layout, use the normal
+  block edits inside that copy, and leave unchanged cells intact. Refuse
+  this operation on tables with attachments or merged cells.
 - An uncertain `insert` or `append` must not automatically retry, even without
   image parts: the first request may have inserted the item already.
 - A freshly written resource serves **200 with an empty body** until it
@@ -804,7 +820,10 @@ documentation disagrees with the service in three places.
   4 MB, and parts count against it.
 - **Reads are eventually consistent.** A page fetched right after a write can
   still show the old content — 8 seconds was not always enough while testing.
-  Do not verify a save by reading it straight back.
+  An old read cannot establish that the write failed. For a confirmed table
+  replacement, record the expected body before verification. A stale
+  answer asks the lane for a fresh read and keeps the original draft.
+  Commit only after the returned content matches.
 
 **No usable change notifications.** Graph webhooks (and Notion's) need a
 public HTTPS endpoint; a desktop plugin cannot have one. Polling cheaply is

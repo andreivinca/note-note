@@ -157,10 +157,14 @@ def test_writes_that_must_not_repeat(verbose):
         onenote.patch_page("/me/onenote/pages/x/content",
                            [{"target": "img:old", "action": "replace", "content": '<img src="name:img"/>'}],
                            [("img", "image/png", b"bytes")])
+        onenote.patch_page("/me/onenote/pages/x/content",
+                           [{"target": "table:old", "action": "replace", "content": "<table></table>"}], [])
     failures += check("a text replacement may be re-run", seen[0]["retry_policy"] is msgraph.RetryPolicy.RESTART,
                       "%r" % (seen[0],))
     failures += check("a save carrying an upload may not", seen[1]["retry_policy"] is msgraph.RetryPolicy.NEVER,
                       "%r" % (seen[1],))
+    failures += check("a table replacement never retries an uncertain response",
+                      seen[2]["retry_policy"] is msgraph.RetryPolicy.NEVER, "%r" % (seen[2],))
 
     payload = os.path.join(WORK, "note.json")
     with open(payload, "w") as f:

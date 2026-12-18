@@ -148,6 +148,21 @@ class MergeStore:
         self._persist()  # The three inputs survive a failed/uncertain write.
         return result
 
+    def _expect(self, saved):
+        stale = self._state["stale"] + [fingerprint(self._state["draft"]["remote"])]
+        self._state["stale"] = list(dict.fromkeys(stale))[-12:]
+        self._state["expected"] = saved
+        self._state["writtenAt"] = time.time()
+
+    def awaiting_verification(self, saved):
+        """A write was acknowledged but the provider must verify the result.
+
+        Guard against a stale read even across restarts. Keep the edit and
+        its original baseline until verification allows commit().
+        """
+        self._expect(self.note(saved))
+        self._persist()
+
     def commit(self, saved, accepted_fields=("title", "body")):
         """Acknowledge saved fields, keeping the remaining local intent staged.
 
@@ -164,10 +179,7 @@ class MergeStore:
             accepted[field] = draft["local"][field]
         self._state["views"][draft["view"]] = accepted
         self._state["history"] = (self._state["history"] + [dict(draft, saved=saved, accepted=sorted(fields))])[-3:]
-        stale = self._state["stale"] + [fingerprint(draft["remote"])]
-        self._state["stale"] = list(dict.fromkeys(stale))[-12:]
-        self._state["expected"] = saved
-        self._state["writtenAt"] = time.time()
+        self._expect(saved)
         if fields == set(saved):
             self._state["draft"] = None
         else:

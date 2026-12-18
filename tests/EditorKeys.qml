@@ -494,7 +494,8 @@ Window {
     // cells may carry the dialect's filler. Both must put the caret first.
     require(tail.replace(/\u00a0/g, "") === Array(data.columns).fill("").join("\uFDD0"),
             "caret did not land in the new row's first cell")
-    require(read() === data.expected, "new row changed other table or note content")
+    var changed = read()
+    require(changed === data.expected, "new row changed other table or note content " + JSON.stringify(changed))
     editor.undo()
     require(editor.plainText() === first, "one undo did not restore the extra line")
     editor.redo()
@@ -2469,6 +2470,34 @@ Window {
     require(!tool.panelOpen && !tool.submit() && !editor.tool("customMonth"), "picker bypassed table capability")
   }
 
+  function fixedTableStructure() {
+    editor.fixedTableStructure = true
+    try {
+      load({ source: "| A | B |\n|---|---|\n| one | two |\n\nAfter\n" })
+      editor.setCursorPosition(editor.plainText().indexOf("two") + 3)
+      var before = editor.documentHtml()
+      for (var id of ["addRow", "delRow", "addCol", "delCol"]) {
+        require(!editor.tool(id), id + " ran in a fixed table")
+      }
+      require(!editor.changeTable("insertRows", 1, 1), "direct edit changed a fixed table")
+      require(editor.documentHtml() === before, "a refused tool changed the document")
+      require(editor.fitPaste("<table><tr><td>nested</td></tr></table>").lacking.length === 0,
+              "fixed rows blocked a nested paste")
+      keys.keyClick(Qt.Key_X)
+      require(editor.plainText().indexOf("twox") >= 0, "fixed table refused text")
+      keys.keyClick(Qt.Key_Return)
+      keys.keyClick(Qt.Key_Return)
+      require(editor.tableContext().rows === 2, "double Enter resized a fixed table")
+      editor.setCursorPosition(editor.plainText().indexOf("After"))
+      editor.updateInTable()
+      require(editor.tools.canExecute(editor.tools.find("currentMonth")), "calendar unavailable outside a table")
+      require(editor.tool("table"), "top-level table unavailable")
+      nestedTableEmptyCell()
+    } finally {
+      editor.fixedTableStructure = false
+    }
+  }
+
   function nestedTableEnter() {
     var source = "<table><tr><td><p>Parent</p></td><td><p>Neighbour</p></td></tr><tr><td><p>before</p>"
       + "<table><tr><td><p>Inner</p></td><td><p>Header</p></td></tr><tr><td><p>first</p></td><td><p>last</p></td></tr></table>"
@@ -2521,7 +2550,9 @@ Window {
       { name: "surrounding paragraphs", source: "Before\n\n" + table + "\nAfter\n", expected: "Before\n\nAfter\n" },
       { name: "first of two tables", source: table + "\nBetween\n\n" + table, expected: "\u00a0\n\nBetween\n\n" + table },
       { name: "second of two tables", source: table + "\nBetween\n\n" + table, index: 1, expected: table + "\nBetween\n" },
-      { name: "inner table", source: nested, expected: "| Parent | Neighbour |\n|---|---|\n| before after | untouched |\n" },
+      { name: "inner table", source: nested,
+        expected: "<table><tr><td><p>Parent</p></td><td><p>Neighbour</p></td></tr>"
+                + "<tr><td><p>before</p><p>after</p></td><td><p>untouched</p></td></tr></table>\n" },
       { name: "parent with inner table", source: nested, index: 1, expected: "" }
     ]
     for (var i = 0; i < cases.length; i++) {
@@ -4132,16 +4163,19 @@ Window {
       { name: "table-shaped code before the table", source: "```\n" + table + "```\n\n" + table + "\nAfter\n",
         expected: "```\n" + table + "```\n\n" + table + blank + "\nAfter\n", columns: 2 },
       { name: "empty paragraph in an earlier table",
-        html: "<p>Before</p><table><tr><td><p>a</p><p></p><p>b</p></td></tr></table>"
+        html: "<p>Before</p><table><tr><td><p>a</p><p>\u00a0</p><p>b</p></td></tr></table>"
             + "<p>Between</p><table><tr><td><p>c</p></td></tr></table><p>After</p>",
-        expected: "Before\n\n| a b |\n|---|\n\nBetween\n\n| c |\n|---|\n|  |\n\nAfter\n",
+        expected: "Before\n\n<table><tr><td><p>a</p><p>\u00a0</p><p>b</p></td></tr></table>"
+                + "\n\nBetween\n\n| c |\n|---|\n|  |\n\nAfter\n",
         columns: 1, tableIndex: 1 },
       { name: "keypad Enter", source: table + "\nAfter\n",
         expected: table + blank + "\nAfter\n", columns: 2, key: Qt.Key_Enter },
       { name: "several paragraphs in earlier cells",
         html: "<p>Before</p><table><tr><td><p>a</p><p>more</p></td><td><p>b</p></td></tr>"
             + "<tr><td><p>1</p><p>extra</p></td><td><p>2</p></td></tr></table><p>After</p>",
-        expected: "Before\n\n| a more | b |\n|---|---|\n| 1 extra | 2 |\n" + blank + "\nAfter\n", columns: 2 }
+        expected: "Before\n\n<table><tr><td><p>a</p><p>more</p></td><td><p>b</p></td></tr>"
+                + "<tr><td><p>1</p><p>extra</p></td><td><p>2</p></td></tr>"
+                + "<tr><td><p></p></td><td><p></p></td></tr></table>\n\nAfter\n", columns: 2 }
     ]
     var ordinary = [
       { name: "last cell of an earlier row", source: table, cellText: "b" },
@@ -4151,6 +4185,7 @@ Window {
     return [
       { name: "tables insert and edit inside another table without changing neighbouring cells", run: function() { nestedTableInsertion("table") } },
       { name: "calendar tables insert and edit inside another table without losing dates", run: function() { nestedTableInsertion("currentMonth") } },
+      { name: "fixed tables accept text but refuse structural changes", run: fixedTableStructure },
       { name: "double Enter adds a row to the innermost table and undoes", run: nestedTableEnter },
       { name: "tables and calendars insert into empty cells and reload without extra content", run: nestedTableEmptyCell },
       { name: "Backspace after a table removes it, preserving neighbours and undo", run: tableBackspace },

@@ -50,6 +50,7 @@ and manual script environment overrides.
 | `canDelete`         | bool   | `remove()` is supported |
 | `canReorder`        | bool   | legacy shorthand for note rows within a tab; new providers declare each row's `reorder` group |
 | `canCreateSection`  | bool   | `createSection()` is supported; the provider supplies its creation action in `footerActions` |
+| `fixedTableStructure` | bool | When true, the editor keeps row and column counts fixed, including on double Enter. Text, formatting, nested tables and calendars remain editable. Defaults to false. |
 | `canImages`         | bool   | a pasted picture can be stored: the editor writes it into the note as `![](file:///…)` and `save()` must carry it to the backend. False (the default) makes ctrl+v say so rather than swallow the paste, and makes a rich paste holding a picture the plain paste. An image may carry a display width the author set with the editor's corner handle, written as `![alt](src){width=N}` — a provider stores it with the image if the backend can, and must at least round-trip the marker |
 | `tools`             | list   | optional: formatting-toolbar capabilities the backend can store — the `toolId`s under `ui/tools/` (`bold italic underline strikeout highlight textColor code h1 h2 h3 p ul ol todo indent outdent quote codeblock rule link`), plus `table` for the table and calendar tools, `h4` `h5` `h6` and `listStyles` for deeper headings and list markers other than a list's default, which no toolbar tool makes but a rich paste can bring, and any other capability a package's tool names; omitted = all (when `markdown`), `[]` = no toolbar. State it: a construct the backend flattens must not be offered, and a save holding one must fail rather than lose it. A rich paste honours the list too: colours the list lacks come off, and anything else it lacks makes the paste plain text (ui/PasteFit.js) |
 | `conflictSource`    | string | optional: what the conflict view calls the other copy of a note (its "Keep …" choice); left out, the provider's `name`. Give it when `name` would not tell the two copies apart — the local notebooks go by the app's own name, so theirs is "File on disk" |
@@ -324,11 +325,15 @@ to the running instance and `rebuild()` is called.
   name their images by a relative path (the local provider's `.assets/`):
   the editor resolves the links against it and the converter measures the
   files through it. Leave it out when every image is an absolute file:// URL.
-- `save(path, title, body, cb, options)` → `cb({ error, warning, conflict, version, merged })`
+- `save(path, title, body, cb, options)` → `cb({ error, warning, conflict, confirmation, version, merged })`
   `options` is optional; `view` identifies the captured document's baseline,
   and `resolution` carries explicit choices from the conflict view.
   A merge-aware provider returns `{error, conflict}` when a
   save needs review and must validate the choices against a fresh remote read.
+  For a write requiring consent, return `{error, confirmation: {message, action, token}}`
+  before writing. Cancel leaves the draft in the editor. Accept submits
+  the draft again with the token in `options.confirmation`. The provider
+  checks it against both the fresh remote source and the requested edit.
   The shared [Python merge library](../lib/notemerge/README.md) implements the
   algorithm, conflict protocol, editing baselines and private recovery storage.
   Providers own format conversion, account identity and conditional writes.

@@ -64,6 +64,19 @@ class KeptPageTests(SaveFixture):
         self.assertEqual(self.calls, [])
         self.assertEqual(self.drive_urls, [])
 
+    def test_tables_cached_by_a_flattening_converter_are_read_again(self):
+        self.remote = ('<html><head><title>Title</title></head><body><table id="table:work">'
+                       '<tr><td><p id="p:one">First</p><p id="p:two">Second</p></td></tr></table></body></html>')
+        self.load()
+        path = Path(onenote.kept_page_path("page"))
+        entry = json.loads(path.read_text())
+        del entry["cellBlocks"]
+        entry["body"] = "| FirstSecond |\n|---|"
+        path.write_text(json.dumps(entry))
+        self.assertEqual(self.cached(), {"miss": True})
+        self.assertIn("<p>First</p><p>Second</p>", self.load()["body"])
+        self.assertIn("<p>First</p><p>Second</p>", self.cached()["body"])
+
     def test_a_page_read_is_kept_and_opens_again_without_a_request_while_its_section_is_quiet(self):
         self.follow()
         loaded = self.load()

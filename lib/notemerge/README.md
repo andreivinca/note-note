@@ -16,7 +16,9 @@ Conflicting line groups are refined into edits against the original line
 ranges, then whole words within one entry. Replacing one block with several
 can merge with independent edits or deletions beside it, including a styled
 list split next to removed blank paragraphs. Words never align across separate
-entries; checking a deleted item remains a conflict. Final line terminators
+entries. Filling an empty `- [ ]` placeholder that the other copy omitted
+adds the new unchecked task. Checking a deleted item or editing a deleted
+label still requires review. Final line terminators
 merge independently, so appending entries can combine with editing or splitting
 the preceding line without discarding blank lines inside the replacement.
 Word refinement is bounded to 4,096 tokens per input line. Independent edits
@@ -96,11 +98,17 @@ the same normalization used for the editor. A complete unchanged projection
 keeps its original subtree, even when import collapses whitespace or displays
 a table's images after it. The final simulation is still checked against the
 complete requested document.
-Legacy tables containing only inline text and breaks can be edited by
+Tables containing only inline text and breaks can be edited by
 replacing that table, the smallest supported Graph target, while copying its
-layout attributes and unchanged cells. This applies only when there are no
-nested paragraphs, lists, tables or images to preserve. Tables with those
-elements continue to use individual targets.
+layout attributes and unchanged cells. Tables with nested paragraphs,
+lists, tables or images use individual targets. Simple edits to inline cells
+stay inline, including inside nested tables, so the next edit to a different
+cell still has the same kind of target. Bare breaks at the edges of a cell
+stay in place when editing a paragraph or nested table between them.
+When changing a bare cell requires replacing a table with individually
+addressable descendants, the OneNote adapter requires explicit consent
+for this revision and draft. It keeps a private copy of the source and
+verifies the result before committing.
 Unsupported restructures, missing targets, and failed validation keep the
 draft and report an error. Table row/column changes and edits without a
 usable Graph target must be made in OneNote. Uncertain inserts and uploads
@@ -134,6 +142,8 @@ contains `{view, resolution}`. Providers that do not opt in keep their existing
 behavior. A returned save view is only for a future accepted load.
 
 `recover()` reads pending local intent without fetching the remote service.
+`awaiting_verification(saved)` records an acknowledged write's expected
+result for stale-read detection while keeping the original baseline and draft.
 `commit(saved, accepted_fields=("body",))` acknowledges a partial write while
 retaining the title draft and advancing only the accepted local body. The
 adapter supplies the actual saved snapshot; journal internals are private.

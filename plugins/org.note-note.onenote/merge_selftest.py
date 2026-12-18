@@ -679,9 +679,9 @@ class SaveFixture(unittest.TestCase):
         path.write_text(json.dumps(dict(value, view=view)))
         return self.invoke(onenote.cmd_onenote_stage, page_id, str(path))
 
-    def update_payload(self, view="", resolution=None):
+    def update_payload(self, view="", resolution=None, confirmation=None):
         path = Path(self.temp.name) / "payload.json"
-        path.write_text(json.dumps({"view": view, "resolution": resolution}))
+        path.write_text(json.dumps({"view": view, "resolution": resolution, "confirmation": confirmation}))
         return str(path)
 
     def save(self, value, view, resolution=None, page_id="page"):
@@ -1064,14 +1064,211 @@ class SaveTests(SaveFixture):
         self.assertTrue({"p:before", "p:after"}.issubset(identifiers))
         self.assertEqual(self.load()["body"], result["body"])
 
+    def test_cell_text_edits_keep_the_existing_font_but_allow_format_changes(self):
+        self.remote = ('<html><head><title>Title</title></head><body><table id="table:month"><tr>'
+                       '<td><p id="p:label" style="text-align:right">'
+                       '<span style="font-family:Arial;font-size:17pt">Label</span></p></td>'
+                       '<td><table id="table:days" style="border:1px solid"><tr>'
+                       '<td><span style="font-family:Calibri;font-size:8pt">Mon</span></td>'
+                       '</tr></table></td></tr></table></body></html>')
+        loaded = self.load()
+        desired = loaded["body"].replace("Label", "Title").replace("Mon", "Tue")
+        result = self.save(note(desired), loaded["view"])
+        self.assertTrue(result.get("ok"), result)
+        current = ET.fromstring(self.remote)
+        self.assertEqual(current.find(".//p").get("style"), "text-align:right")
+        self.assertEqual([(node.text, node.get("style")) for node in current.iter("span")],
+                         [("Title", "font-family:Arial;font-size:17pt"), ("Tue", "font-family:Calibri;font-size:8pt")])
+        again = self.load()
+        bold = again["body"].replace("Title", "<strong>New</strong>")
+        self.assertTrue(self.save(note(bold), again["view"]).get("ok"))
+        self.assertEqual(self.load()["body"], bold)
+
+    def test_editing_one_inline_cell_keeps_the_others_editable_after_reload(self):
+        self.remote = ('<html><head><title>Title</title></head><body><table id="table:calendar">'
+                       '<tr><td>Day</td><td>Notes</td></tr><tr><td>Monday</td><td><br/></td></tr>'
+                       '</table></body></html>')
+        loaded = self.load()
+        for before, after in (("Monday |  |", "Monday | Meeting |"), ("Monday", "Tuesday"),
+                              ("Meeting", ""), ("Tuesday", "Wednesday")):
+            with self.subTest(before=before, after=after):
+                desired = loaded["body"].replace(before, after)
+                self.assertNotEqual(desired, loaded["body"])
+                saved = self.save(note(desired), loaded["view"])
+                self.assertTrue(saved.get("ok"), saved)
+                loaded = self.load()
+                self.assertEqual(loaded["body"], desired)
+                self.assertIsNone(ET.fromstring(self.remote).find(".//td/p"))
+
     def test_untargetable_cell_does_not_replace_nested_editable_content(self):
         self.remote = ('<html><head><title>Title</title></head><body><div><table id="table:mixed">'
                        '<tr><td><p id="p:keep">Keep</p></td><td><br/></td></tr></table></div></body></html>')
         loaded = self.load()
         result = self.save(note(loaded["body"].replace('| Keep |  |', '| Keep | Added |')), loaded["view"])
-        self.assertIn("no editable paragraph", result.get("error", ""))
+        self.assertIn("Confirm the table update", result.get("error", ""))
         self.assertFalse(any(method == "PATCH" for method, *_ in self.calls))
         self.assertIn('id="p:keep"', self.remote)
+        self.assertIn("token", result["confirmation"])
+
+    def test_confirmed_table_edit_preserves_nested_layout_and_targets_the_next_paragraph(self):
+        self.remote = ('<html><head><title>Title</title></head><body><p id="p:previous">Previous</p>'
+                       '<table id="table:month" style="border:1px solid;border-collapse:collapse"><tr>'
+                       '<td style="width:155px"><p id="p:keep" data-tag="to-do:completed">Check</p>'
+                       '<table id="table:week" style="border:1px solid"><tr><td>Day</td>'
+                       '<td style="width:53px">Old</td></tr></table><br/></td>'
+                       '<td style="width:64px"><br/></td></tr></table><p id="p:end">End</p></body></html>')
+        original = self.remote
+        loaded = self.load()
+        desired = loaded["body"].replace("Old", "Edited").replace("<p></p>", "<p>Added</p>")
+        self.assertIn("Added", desired)
+        pending = self.save(note(desired), loaded["view"])
+        self.assertIn("confirmation", pending)
+        self.assertEqual(self.remote, original)
+        payload = self.update_payload(loaded["view"], confirmation=pending["confirmation"]["token"])
+        result = self.invoke(onenote.cmd_onenote_update, "page", payload)
+        self.assertTrue(result.get("ok"), result)
+        self.assertEqual(self.calls[-1][0], "GET")
+        backup = self.store().directory / "before-table.json"
+        self.assertEqual(json.loads(backup.read_text())["html"], original)
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        operations = [op for method, _, data in self.calls if method == "PATCH" for op in json.loads(data)]
+        self.assertEqual([op["target"] for op in operations], ["table:month"])
+        content = ET.fromstring(operations[0]["content"])
+        self.assertTrue(all("id" not in element.attrib for element in content.iter()))
+        self.assertEqual([table.get("border") for table in content.iter("table")], ["1", "1"])
+        self.assertEqual([cell.get("style") for cell in content.iter("td")],
+                         ["width:155px", None, "width:53px", "width:64px"])
+        self.assertEqual(content.find("./tr/td/p").get("data-tag"), "to-do:completed")
+        self.assertIsNotNone(content.find("./tr/td/br"))
+        self.assertIn('id="p:previous"', self.remote)
+        self.assertIn('id="p:end"', self.remote)
+        again = self.load()
+        self.assertEqual(again["body"], desired)
+        self.calls.clear()
+        saved = self.save(note(desired.replace("Added", "Next")), again["view"])
+        self.assertTrue(saved.get("ok"), saved)
+        operations = [op for method, _, data in self.calls if method == "PATCH" for op in json.loads(data)]
+        self.assertEqual(len(operations), 1)
+        self.assertTrue(operations[0]["target"].startswith("p:"))
+
+    def test_confirmation_cannot_authorize_another_table_revision_or_draft(self):
+        self.remote = ('<html><head><title>Title</title></head><body><table id="table:mixed">'
+                       '<tr><td><p id="p:keep">Keep</p></td><td>Old</td></tr></table></body></html>')
+        loaded = self.load()
+        desired = loaded["body"].replace("Old", "New")
+        pending = self.save(note(desired), loaded["view"])
+        first = pending["confirmation"]["token"]
+        self.remote = self.remote.replace("p:keep", "p:changed")
+        payload = self.update_payload(loaded["view"], confirmation=first)
+        second = self.invoke(onenote.cmd_onenote_update, "page", payload)["confirmation"]["token"]
+        self.assertNotEqual(first, second)
+        self.assertTrue(self.stage(note(desired.replace("New", "Newest")), loaded["view"])["ok"])
+        payload = self.update_payload(loaded["view"], confirmation=second)
+        result = self.invoke(onenote.cmd_onenote_update, "page", payload)
+        self.assertNotEqual(result["confirmation"]["token"], second)
+        self.assertFalse(any(method == "PATCH" for method, *_ in self.calls))
+
+    def test_stale_read_after_confirmed_table_edit_never_repeats_the_write(self):
+        self.remote = ('<html><head><title>Title</title></head><body><table id="table:mixed">'
+                       '<tr><td><p id="p:keep">Keep</p></td><td>Old</td></tr></table></body></html>')
+        loaded = self.load()
+        desired = loaded["body"].replace("Old", "New")
+        pending = self.save(note(desired), loaded["view"])
+        payload = self.update_payload(loaded["view"], confirmation=pending["confirmation"]["token"])
+        original = self.remote
+        with patch.object(onenote, "patch_page", return_value=(204, "")) as write:
+            for attempt in range(2):
+                with self.assertRaises(StaleRemote):
+                    self.invoke(onenote.cmd_onenote_update, "page", payload)
+            write.assert_called_once()
+        with self.store() as journal:
+            self.assertEqual(journal.staged(), note(desired))
+        self.remote = original.replace("Old", "New")
+        result = self.invoke(onenote.cmd_onenote_update, "page", payload)
+        self.assertTrue(result.get("ok"), result)
+        self.assertFalse(any(method == "PATCH" for method, *_ in self.calls))
+
+    def test_several_paragraphs_and_breaks_in_cells_round_trip_independently(self):
+        self.remote = ('<html><head><title>Title</title></head><body><table id="table:work"><tr>'
+                       '<td><p id="p:first">First</p><p id="p:last">Second</p></td>'
+                       '<td><p id="p:lines">A<br/>B</p></td><td>Left<br/>Right</td>'
+                       '</tr></table></body></html>')
+        loaded = self.load()
+        self.assertIn("<p>First</p><p>Second</p>", loaded["body"])
+        self.assertIn("<p>A<br />B</p>", loaded["body"])
+        self.assertIn("<p>Left<br />Right</p>", loaded["body"])
+        desired = loaded["body"].replace("Second", "Changed")
+        result = self.save(note(desired), loaded["view"])
+        self.assertTrue(result.get("ok"), result)
+        operations = [op for method, _, data in self.calls if method == "PATCH" for op in json.loads(data)]
+        self.assertEqual([op["target"] for op in operations], ["p:last"])
+        self.assertEqual(self.load()["body"], desired)
+
+    def test_bare_formatted_label_beside_a_nested_table_keeps_the_inner_layout(self):
+        self.remote = ('<html><head><title>Title</title></head><body><table id="table:root"><tr><td>'
+                       '<span style="font-weight:bold">Month</span> label'
+                       '<table id="table:dates" style="border:1px solid"><tr><td style="width:60px">1. Dec</td>'
+                       '<td>First<br/><br/>Third</td></tr></table><br/></td></tr></table></body></html>')
+        loaded = self.load()
+        self.assertIn("<p><strong>Month</strong> label</p>", loaded["body"])
+        self.assertIn("<p>1. Dec</p>", loaded["body"])
+        self.assertIn("<p>First<br /><br />Third</p>", loaded["body"])
+        desired = loaded["body"].replace("Month", "December")
+        pending = self.save(note(desired), loaded["view"])
+        self.assertFalse(self.operations())
+        payload = self.update_payload(loaded["view"], confirmation=pending["confirmation"]["token"])
+        result = self.invoke(onenote.cmd_onenote_update, "page", payload)
+        self.assertTrue(result.get("ok"), result)
+        self.assertEqual([op["target"] for op in self.operations()], ["table:root"])
+        inner = ET.fromstring(self.remote).find(".//td/table")
+        self.assertEqual(inner.get("border"), "1")
+        self.assertEqual(inner.find("./tr/td").get("style"), "width:60px")
+        self.assertEqual(self.load()["body"], desired)
+
+    def test_editing_beside_a_cell_gap_and_then_filling_it(self):
+        self.remote = ('<html><head><title>Title</title></head><body><table id="table:gap"><tr>'
+                       '<td><p id="p:before">Before</p><br/><p id="p:after">After</p></td>'
+                       '<td><p id="p:other">Other</p></td></tr></table></body></html>')
+        loaded = self.load()
+        desired = loaded["body"].replace("After", "Later")
+        self.assertIn("<p>\u00a0</p>", desired)
+        result = self.save(note(desired), loaded["view"])
+        self.assertTrue(result.get("ok"), result)
+        self.assertEqual([op["target"] for op in self.operations()], ["p:after"])
+        again = self.load()
+        self.calls.clear()
+        filled = again["body"].replace("\u00a0", "Between")
+        pending = self.save(note(filled), again["view"])
+        self.assertFalse(self.operations())
+        payload = self.update_payload(again["view"], confirmation=pending["confirmation"]["token"])
+        result = self.invoke(onenote.cmd_onenote_update, "page", payload)
+        self.assertTrue(result.get("ok"), result)
+        self.assertEqual([op["target"] for op in self.operations()], ["table:gap"])
+        self.assertEqual(self.load()["body"], filled)
+
+    def test_wrong_table_contents_on_readback_preserve_the_draft_and_original(self):
+        self.remote = ('<html><head><title>Title</title></head><body><table id="table:mixed">'
+                       '<tr><td><p id="p:keep">Keep</p></td><td>Old</td></tr>'
+                       '<tr><td>After</td><td><br/></td></tr></table></body></html>')
+        original = self.remote
+        loaded = self.load()
+        desired = loaded["body"].replace("Old", "New")
+        pending = self.save(note(desired), loaded["view"])
+        payload = self.update_payload(loaded["view"], confirmation=pending["confirmation"]["token"])
+
+        def partial_update(url, commands, parts):
+            # A missing trailing cell disappears in a padded pipe table.
+            self.remote = original.replace("Old", "New").replace("<td><br/></td>", "")
+            self.assertEqual(onenote.onenote_md.html_to_markdown(self.remote)["body"], desired)
+            return 204, ""
+
+        with patch.object(onenote, "patch_page", side_effect=partial_update) as write:
+            result = self.invoke(onenote.cmd_onenote_update, "page", payload)
+        write.assert_called_once()
+        self.assertIn("did not return", result["error"])
+        with self.store() as journal:
+            self.assertEqual(journal.staged(), note(desired))
+            self.assertEqual(json.loads((journal.directory / "before-table.json").read_text())["html"], original)
 
     def test_color_conversion_and_reset_preserve_checkboxes_and_neighbours(self):
         self.remote = ('<html><head><title>Title</title></head><body><div id="div:food">'
@@ -1450,6 +1647,30 @@ class SaveTests(SaveFixture):
         self.assertEqual(len(targets), 1)
         self.assertTrue(targets[0].startswith("p:"))
 
+    def test_nested_table_edit_leaves_boundary_breaks_and_neighbours_in_place(self):
+        self.remote = ('<html><head><title>Title</title></head><body><table id="table:outer">'
+                       '<tr><td><p id="p:label">Month</p><table id="table:inner">'
+                       '<tr><td>Day</td><td>Notes</td></tr><tr><td>1</td><td>Old</td></tr>'
+                       '</table><br/></td><td><p id="p:keep">Keep</p><br/></td></tr>'
+                       '</table></body></html>')
+        loaded = self.load()
+        desired = loaded["body"].replace("Old", "Edited")
+        self.assertNotEqual(desired, loaded["body"])
+        saved = self.save(note(desired), loaded["view"])
+        self.assertTrue(saved.get("ok"), saved)
+        operations = [op for method, _, data in self.calls if method == "PATCH" for op in json.loads(data)]
+        self.assertEqual([op["target"] for op in operations], ["table:inner"])
+        self.assertIn('id="p:keep"', self.remote)
+        self.assertIn('id="p:label"', self.remote)
+        self.assertEqual(len(list(ET.fromstring(self.remote).iter("br"))), 2)
+        again = self.load()
+        self.assertEqual(again["body"], desired)
+        next_edit = desired.replace("Day", "Date")
+        self.assertNotEqual(next_edit, desired)
+        saved = self.save(note(next_edit), again["view"])
+        self.assertTrue(saved.get("ok"), saved)
+        self.assertEqual(self.load()["body"], next_edit)
+
     def test_nested_table_insertion_into_empty_cell(self):
         self.remote = ('<html><head><title>Title</title></head><body><table id="table:outer">'
                        '<tr><td><p id="p:head1">Parent</p></td><td><p id="p:head2">Neighbour</p></td></tr>'
@@ -1590,6 +1811,19 @@ class SaveTests(SaveFixture):
         self.assertEqual(len(operations), 1)
         self.assertTrue(operations[0]["target"].startswith("p:"))
         self.assertNotIn("Apples", operations[0]["content"])
+
+    def test_filling_a_blank_task_missing_from_the_next_read(self):
+        self.remote = page_html(note("- [ ] Apples\n- [ ] Bread\n- [ ]\n\nAfter"))
+        loaded = self.load()
+        self.assertIn("- [ ]\n", loaded["body"])
+        self.remote = page_html(note("- [x] Apples\n- [ ] Bread\n\nAfter"))
+        ours = note("- [ ] Apples\n- [ ] Bread\n- [ ] Coffee\n\nAfter")
+        saved = self.save(ours, loaded["view"])
+        self.assertTrue(saved.get("ok"), saved)
+        expected = note("- [x] Apples\n- [ ] Bread\n- [ ] Coffee\n\nAfter")
+        self.assertEqual(self.load()["body"], onenote.normalize_note(expected)["body"])
+        operations = [op for method, _, data in self.calls if method == "PATCH" for op in json.loads(data)]
+        self.assertEqual([op["action"] for op in operations], ["insert"])
 
     def test_late_phone_checkbox_edit_still_targets_the_same_item(self):
         self.remote = page_html(note("- [ ] Apples\n- [ ] Bread\n- [ ] Coffee"))
@@ -2106,6 +2340,20 @@ class SaveTests(SaveFixture):
         recovered = self.load()
         self.assertTrue(recovered["recovered"])
         self.assertEqual(recovered["body"], "typed")
+        self.assertEqual(self.calls, [])
+
+    def test_incomplete_payload_cannot_clear_a_pending_draft(self):
+        view = self.load()["view"]
+        self.calls.clear()
+        self.assertTrue(self.stage(note("typed"), view)["ok"])
+        for incomplete in ({"resolution": {}}, {"title": ""}, {"body": ""}, note(None), note("", None)):
+            with self.subTest(payload=incomplete):
+                self.assertIn("error", self.stage(incomplete, view))
+                recovered = self.load()
+                self.assertEqual((recovered["title"], recovered["body"]), ("Title", "typed"))
+        self.assertTrue(self.stage(note("", ""), view)["ok"])
+        cleared = self.load()
+        self.assertEqual((cleared["title"], cleared["body"]), ("", ""))
         self.assertEqual(self.calls, [])
 
     def test_a_save_writes_the_newest_text_staged(self):

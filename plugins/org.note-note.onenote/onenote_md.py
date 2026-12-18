@@ -90,6 +90,33 @@ class TreeBuilder(HTMLParser):
 
 # ---------------------------------------------------------------- HTML -> Markdown
 
+def cell_blocks(cell):
+    """Keep adjacent inline runs together beside lists and nested tables."""
+    paragraph = Node("p")
+    for child in cell.children:
+        if child.tag not in htmltables.BLOCK_TAGS and child.tag != "br":
+            if paragraph.children or child.tag is not None or child.text.strip():
+                paragraph.children.append(child)
+            continue
+        if paragraph.children:
+            yield paragraph
+            paragraph = Node("p")
+        yield child
+    if paragraph.children:
+        yield paragraph
+
+
+def cell_lines(text):
+    """Keep breaks in one paragraph, including consecutive hard breaks."""
+    lines = text.split("\n")
+    for index, line in enumerate(lines):
+        if not line.strip() and len(lines) > 1:
+            lines[index] = "\\"
+        else:
+            lines[index] = escape_line_start(line) + ("  " if index + 1 < len(lines) else "")
+    return "\n".join(lines)
+
+
 class Converter:
     def __init__(self, image_path_for=None, audio_path_for=None, audio_identity_for=None):
         self.lines = []
@@ -306,7 +333,7 @@ class Converter:
             if t == "cite":
                 text = "*%s*" % text if text else ""
                 prefix = ""
-            if text and not prefix and node.children and node.children[0].tag is None:
+            if text and not prefix and not self.table_depth and node.children and node.children[0].tag is None:
                 text = escape_line_start(text)
             if text or prefix.startswith("- ["):
                 plain = not prefix
@@ -314,7 +341,10 @@ class Converter:
                     self.lines[-1] = self.lines[-1] + "  "        # hard break
                 elif self.last is not None and self.last != ("p" if plain else "item") and self.lines and self.lines[-1] != "":
                     self.lines.append("")                          # text <-> list boundary
-                self.lines.append(prefix + text.replace("\n", "  \n"))
+                if self.table_depth and plain:
+                    self.lines.append(cell_lines(text))
+                else:
+                    self.lines.append(prefix + text.replace("\n", "  \n"))
                 self.last = "p" if plain else "item"
             return
         if t in ("h1", "h2", "h3", "h4", "h5", "h6"):
@@ -490,10 +520,10 @@ class Converter:
     def rich_cell(self, node):
         """Keep paragraph and nested table boundaries within a cell."""
         if not any(child.tag in htmltables.BLOCK_TAGS for child in node.children):
-            return self.inline(node).strip()
+            return cell_lines(self.inline(node).strip())
         converter = Converter(self.image_path_for, self.audio_path_for, self.audio_identity_for)
         converter.table_depth = self.table_depth + 1
-        for child in node.children:
+        for child in cell_blocks(node):
             task = child.tag == "p" and converter.para_prefix(child).startswith("- [")
             if not (task and converter.last == "item"):
                 if converter.lines and converter.lines[-1] != "":
@@ -712,7 +742,7 @@ def _p(tag, html):
     return "<p%s>%s</p>" % (style, html)
 
 
-def _render_blocks(tokens, out, depth=0, image_ref=None, audio_ref=None):
+def _render_blocks(tokens, out, depth=0, image_ref=None, audio_ref=None, in_cell=False):
     for t in tokens or []:
         ty = t["type"]
         if ty == "blank_line":
@@ -725,6 +755,11 @@ def _render_blocks(tokens, out, depth=0, image_ref=None, audio_ref=None):
             media = _lone_media(t)
             if media is not None:
                 out.append(_img_html(media, image_ref) if media["type"] == "image" else _audio_html(media, audio_ref))
+                continue
+            if in_cell:
+                # Cells keep separate paragraphs and breaks within a paragraph.
+                tag, line = _tag_prefix(t.get("children") or [])
+                out.append(_p(tag, _inline_html(line, image_ref, audio_ref).replace("\n", "<br/>")))
                 continue
             for tag, html in _paragraphs(t.get("children"), image_ref, audio_ref):
                 out.append(_p(tag, html))
@@ -849,7 +884,7 @@ def _render_table(t, out, image_ref=None, audio_ref=None):
 def _render_cell(cell, image_ref, audio_ref=None):
     if cell.get("attrs", {}).get("block"):
         parts = []
-        _render_blocks(cell.get("children"), parts, image_ref=image_ref, audio_ref=audio_ref)
+        _render_blocks(cell.get("children"), parts, image_ref=image_ref, audio_ref=audio_ref, in_cell=True)
         return "".join(parts) or "<p><br/></p>"
     return _inline_html(cell.get("children"), image_ref, audio_ref)
 
