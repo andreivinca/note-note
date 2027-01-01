@@ -12,15 +12,16 @@
 
 ## Cutting a release
 
-Build and verify local standalone and plugin archives using the
-[release archive commands](standalone.md#release-archives). Outputs and
-checksums go to `build/dist/<version>/`. Creating these artifacts does not
-publish a GitHub release, merge the development branch or update the marketplace.
+GitHub Actions builds the release ([`build.yml`](../.github/workflows/build.yml)).
+Every push to `master` and every pull request builds and tests the native and
+Omarchy archives on Arch, and builds the Flatpak bundle on Ubuntu, where it is
+only checked to install and start. The files are kept with the run. Pushing a `v*` tag does the same and then opens a **draft**
+release holding them, with one `SHA256SUMS` over all of them. Nothing is
+public until the draft is published.
 
-Build the standalone Flatpak separately using the [Flatpak guide](flatpak.md).
-It uses the same release version and shared application, with its own
-runtime, permissions and bundle checksum.
-
+The same files can be built locally with the
+[release archive commands](standalone.md#release-archives) and the
+[Flatpak guide](flatpak.md); they go to `build/dist/<version>/`.
 
 1. Work is committed **only when the author asks for it**.
 2. Bump `version` in `manifest.json` (semver: breaking layout/contract change
@@ -28,10 +29,13 @@ runtime, permissions and bundle checksum.
    `packaging/desktop/io.github.andreivinca.note-note.metainfo.xml`. Nothing
    else carries the version: CMake and the packagers read it from there.
 3. `omarchy plugin validate .` must pass.
-4. Commit, push to `master`.
-5. `gh release create vX.Y.Z --title "Note Note X.Y.Z" --notes "…"` — notes
-   are written for users: what changed and what it means, not a commit log.
-6. Users update with `omarchy plugin update io.github.andreivinca.note-note`.
+4. Commit, push to `master`, and wait for its build to pass.
+5. `git tag vX.Y.Z && git push origin vX.Y.Z`. The build fails when the tag
+   does not name the manifest's version.
+6. When the draft is there, write its notes and publish it:
+   `gh release edit vX.Y.Z --notes "…" --draft=false`. Notes are written for
+   users: what changed and what it means, not a commit log.
+7. Users update with `omarchy plugin update io.github.andreivinca.note-note`.
 
 Keep the README, `docs/providers.md` and `docs/` in the same commit as
 the behaviour they describe.

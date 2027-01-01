@@ -32,4 +32,6 @@ flatpak build-bundle \
   sha256sum --check "$bundle.sha256"
 )
 
+python3 packaging/flatpak_info.py --repo "$flatpak_dir/repo" --arch "$arch" "$output_dir/$bundle"
+
 printf '\nBundle: %s\nBuild log: %s\n' "$output_dir/$bundle" "$flatpak_dir/build.log"

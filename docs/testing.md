@@ -17,6 +17,10 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
+[GitHub Actions](../.github/workflows/build.yml) runs this entry point on every
+push to `master` and every pull request. The aggregate runner needs Quickshell
+and the Omarchy shell, and stays a local check.
+
 Theme tests cover desktop precedence, Omarchy surfaces and user overrides,
 KDE roles, fallback colors, live file replacement and theme symlink changes.
 A fake Settings portal runs on a private D-Bus session to check appearance

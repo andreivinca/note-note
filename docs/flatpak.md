@@ -27,7 +27,7 @@ runtime; the manifest builds a pinned, checksum-verified inotify-tools
 source archive and then the application using CMake. Host Qt packages
 are not used. The Qt text inspector is compiled into the executable.
 
-Set up the build tools once. The build script also uses Bash, Python 3,
+Set up the build tools once. The build script also uses Bash, Git, Python 3,
 and the standard `sha256sum` utility on the host:
 
 ```bash
@@ -58,6 +58,7 @@ JOBS=4 ./build-flatpak.sh
 |---|---|
 | Installable bundle | `build/dist/<version>/note-note-<version>-<arch>.flatpak` |
 | SHA-256 checksum | The bundle path followed by `.sha256` |
+| Build info: commits of the source, app, runtime and SDK | `build/dist/<version>/FLATPAK-BUILD-INFO.json` |
 | Build log | `build/flatpak/build.log` |
 | Build files and cache | `build/flatpak/app/` and `build/flatpak/cache/` |
 | Local OSTree repository | `build/flatpak/repo/` |

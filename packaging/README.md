@@ -9,6 +9,7 @@ every package uses the same launcher, application icon, and store metadata.
 | `flatpak/` | Flatpak manifest for building the current working tree |
 | `build-info.json.in` | Build metadata template configured by CMake |
 | `package.py` | Creates native standalone and Omarchy plugin release archives |
+| `flatpak_info.py` | Records what a Flatpak bundle was built from, run by `build-flatpak.sh` |
 
 Add other formats in their own directories when implemented, for example
 `aur/` for an AUR package. Reuse the files in `desktop/` through the CMake
