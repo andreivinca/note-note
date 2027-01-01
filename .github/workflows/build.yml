@@ -1,0 +1,112 @@
+name: Build
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Arch ships the Qt that Omarchy runs, so the native archive is built
+  # against the same one.
+  native:
+    name: Native and Omarchy archives
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    timeout-minutes: 30
+    env:
+      OMARCHY_VERSION: v4.6.3
+    steps:
+      # Before the checkout, which needs git to leave a repository behind:
+      # the packager reads the commit and the tracked files from it.
+      - name: Install build and test dependencies
+        run: >
+          pacman -Syu --noconfirm --needed
+          cmake git inotify-tools jq ninja python
+          qt6-declarative qt6-multimedia qt6-svg
+      - uses: actions/checkout@v7
+      - name: Trust the checkout, which the container's user does not own
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Check that the tag names the manifest's version
+        if: github.ref_type == 'tag'
+        run: test "$GITHUB_REF_NAME" = "v$(jq -r .version manifest.json)"
+      - name: Install the Omarchy plugin validator
+        run: |
+          git clone --depth 1 --branch "$OMARCHY_VERSION" --filter=blob:none --sparse \
+            https://github.com/basecamp/omarchy.git "$RUNNER_TEMP/omarchy"
+          git -C "$RUNNER_TEMP/omarchy" sparse-checkout set bin
+          echo "$RUNNER_TEMP/omarchy/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: |
+          cmake -S . -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+          cmake --build build/release --parallel
+      - name: Test
+        run: ctest --test-dir build/release --output-on-failure --parallel 4
+      - name: Package
+        run: python3 packaging/package.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native
+          path: |
+            build/dist/*/*.tar.xz
+            build/dist/*/BUILD-INFO.json
+          if-no-files-found: error
+
+  flatpak:
+    name: Flatpak bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Flatpak, its builder and the KDE SDK
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes dbus flatpak
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user --noninteractive flathub \
+            org.flatpak.Builder org.kde.Sdk//6.11 org.kde.Platform//6.11
+      # The builder runs in a sandbox of its own and reaches the installed SDK
+      # over a session bus, which a runner does not have.
+      - name: Build
+        run: JOBS="$(nproc)" dbus-run-session -- ./build-flatpak.sh
+      - name: Check that the installed bundle starts
+        run: |
+          flatpak install --user --noninteractive build/dist/*/*.flatpak
+          answer="$(flatpak run --env=QT_QPA_PLATFORM=offscreen io.github.andreivinca.note-note --version)"
+          test "$answer" = "note-note $(jq -r .version manifest.json)"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: flatpak
+          path: |
+            build/dist/*/*.flatpak
+            build/dist/*/FLATPAK-BUILD-INFO.json
+          if-no-files-found: error
+
+  # A draft: its author writes the notes and publishes it.
+  release:
+    name: Draft release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [native, flatpak]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+      - name: Create the draft with its files and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir release
+          find artifacts -type f -exec mv -t release {} +
+          cd release
+          sha256sum -- * > ../SHA256SUMS
+          mv ../SHA256SUMS .
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+            --title "Note Note ${GITHUB_REF_NAME#v}" --notes "" -- *

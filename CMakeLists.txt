@@ -139,4 +139,6 @@ if(BUILD_TESTING)
         ENVIRONMENT "NOTE_NOTE_HARNESS=$<TARGET_FILE:note-note-harness>" TIMEOUT 90)
     set_tests_properties(native-ordering PROPERTIES
         ENVIRONMENT "NOTE_NOTE_HARNESS=$<TARGET_FILE:note-note-harness>" TIMEOUT 60)
+    set_tests_properties(native-signout PROPERTIES
+        ENVIRONMENT "NOTE_NOTE_HARNESS=$<TARGET_FILE:note-note-harness>" TIMEOUT 90)
 endif()
